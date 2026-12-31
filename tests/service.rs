@@ -92,3 +92,13 @@ fn a_limit_on_the_servers_memory_is_not_for_what_it_runs() {
     let own = std::fs::read_to_string(format!("/proc/{}/limits", srv.pid())).unwrap();
     assert!(own.lines().any(|l| l.starts_with("Max data size") && l.contains("268435456")), "{own}");
 }
+
+// A service's CPUAffinity= leaves it some of the machine's processors
+#[test]
+fn the_machine_has_the_processors_the_server_may_not_use() {
+    let online = std::fs::read_to_string("/proc/cpuinfo").unwrap().lines().filter(|l| l.starts_with("processor")).count();
+    let srv = Server::start_limited(Folder::new(), "", &[], Some(Limit::OneCpu));
+    let own = std::fs::read_to_string(format!("/proc/{}/status", srv.pid())).unwrap();
+    assert!(own.lines().any(|l| l.split_whitespace().eq(["Cpus_allowed_list:", "0"])), "{own}");
+    assert_eq!(srv.get("/machine/system_info").result()["system_info"]["cpu_info"]["cpu_count"], online);
+}

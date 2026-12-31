@@ -211,11 +211,28 @@ pub(super) fn python_version() -> (Value, String) {
     (json!([0, 0, 0, "final", 0]), "unknown".into())
 }
 
+/// The machine's processors, as os.cpu_count() counts them. The ones this process may use can be fewer: a service's
+/// CPUAffinity= leaves it some of them
+pub(crate) fn cpu_count() -> Option<usize> {
+    let count = |online: String| {
+        online
+            .trim()
+            .split(',')
+            .map(|range| {
+                let (first, last) = range.split_once('-').unwrap_or((range, range));
+                Some(last.parse::<usize>().ok()?.checked_sub(first.parse().ok()?)? + 1)
+            })
+            .sum::<Option<usize>>()
+    };
+    let online = std::fs::read_to_string("/sys/devices/system/cpu/online").ok().and_then(count);
+    online.or_else(|| std::thread::available_parallelism().map(|n| n.get()).ok())
+}
+
 pub(super) fn get_cpu_info() -> Value {
     let arch = machine_arch();
     let bits = if std::mem::size_of::<usize>() == 8 { "64bit" } else { "32bit" };
     let mut info = json!({
-        "cpu_count": std::thread::available_parallelism().map(|n| n.get()).ok(),
+        "cpu_count": cpu_count(),
         "bits": bits,
         "processor": arch,
         "cpu_desc": "",

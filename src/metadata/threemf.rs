@@ -8,9 +8,6 @@
 use super::*;
 use crate::pycompat::posixpath::{basename, dirname, join, normpath, splitext};
 
-/// Changes with what is read from a .3mf, so what an earlier version, or
-/// QIDI's Moonraker, stored of one is read again
-pub const READER: &str = "moonruster 1";
 /// The most of one of the archive's settings files that is read
 const MAX_SETTINGS: u64 = 64 * 1024 * 1024;
 
@@ -129,7 +126,6 @@ pub(super) fn extract(path: &Path, filename: &str) -> Result<Map<String, Value>,
         m.extend(slicer.parse_gcode_start_byte().map(|b| ("gcode_start_byte".into(), b)));
     }
     m.insert("thumbnails".into(), json!([{"width": 512, "height": 512, "size": 0, "relative_path": picture(filename, index)}]));
-    m.insert("vo_3mf_extractor".into(), json!(READER));
     m.extend(file_stamp(&meta));
     Ok(m)
 }

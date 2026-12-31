@@ -37,6 +37,8 @@ struct Args {
     verbose: bool,
     debug: bool,
     asyncio_debug: bool,
+    /// the Moonraker this one runs in place of
+    moonraker_py: String,
 }
 
 fn env_bool(key: &str) -> bool {
@@ -72,6 +74,7 @@ fn parse_args(argv: &[String]) -> Args {
         verbose: env_bool("MOONRAKER_VERBOSE_LOGGING"),
         debug: env_bool("MOONRAKER_ENABLE_DEBUG"),
         asyncio_debug: env_bool("MOONRAKER_ASYNCIO_DEBUG"),
+        moonraker_py: String::new(),
     };
     // argparse also accepts attached short values ("-d/path") and clustered
     // short flags ("-nv"); expand those first
@@ -126,7 +129,7 @@ fn parse_args(argv: &[String]) -> Args {
             // MOONRAKER_ARGS from existing service env files: "-m moonraker"
             // or, on older installs, the path to moonraker.py
             "-m" | "moonraker" => {}
-            p if p.ends_with("moonraker.py") => {}
+            p if p.ends_with("moonraker.py") => a.moonraker_py = p.to_string(),
             other => {
                 eprintln!("moonruster: error: unrecognized arguments: {}", other);
                 std::process::exit(2);
@@ -211,6 +214,7 @@ fn main() {
     app_args.insert("software_version".into(), json!(MOONRAKER_COMPAT_VERSION));
     app_args.insert("log_file".into(), json!(log_file));
     app_args.insert("python_version".into(), json!(format!("moonruster {} (rust)", env!("CARGO_PKG_VERSION"))));
+    app_args.insert("moonraker_py".into(), json!(args.moonraker_py));
     app_args.insert("launch_args".into(), json!(argv.join(" ")));
     app_args.insert("msgspec_enabled".into(), json!(true));
     app_args.insert("uvloop_enabled".into(), json!(false));

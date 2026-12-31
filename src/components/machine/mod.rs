@@ -47,6 +47,7 @@ mod providers;
 mod sysinfo;
 
 use providers::*;
+pub(crate) use sysinfo::cpu_count;
 #[cfg(feature = "update-manager")]
 pub(crate) use sysinfo::parse_os_release;
 use sysinfo::*;

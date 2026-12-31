@@ -56,6 +56,8 @@ pub enum Limit {
     OpenFiles(u64),
     /// its own memory, as a service's soft limit
     Memory(u64),
+    /// one processor
+    OneCpu,
 }
 
 pub struct Server {
@@ -107,11 +109,27 @@ impl Server {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_moonruster"));
         cmd.arg("-d").arg(&folder.0).stdout(Stdio::null()).stderr(std::fs::File::create(folder.0.join("stderr.txt")).unwrap()).env("TMPDIR", folder.0.join("tmp"));
         cmd.envs(env.iter().copied());
-        if let Some(limit) = limit {
+        // the Moonraker it runs in place of
+        cmd.args(Some(folder.0.join("moonraker/moonraker.py")).filter(|p| p.is_file()));
+        if let Some(Limit::OneCpu) = limit {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: both calls only fill or read the set here
+            unsafe {
+                cmd.pre_exec(|| {
+                    let mut one: libc::cpu_set_t = std::mem::zeroed();
+                    libc::CPU_SET(0, &mut one);
+                    match libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &one) {
+                        0 => Ok(()),
+                        _ => Err(std::io::Error::last_os_error()),
+                    }
+                });
+            }
+        } else if let Some(limit) = limit {
             let (resource, soft, hard) = match limit {
                 Limit::FileSize(n) => (libc::RLIMIT_FSIZE, n, n),
                 Limit::OpenFiles(n) => (libc::RLIMIT_NOFILE, n, n),
                 Limit::Memory(n) => (libc::RLIMIT_DATA, n, libc::RLIM_INFINITY),
+                Limit::OneCpu => unreachable!(),
             };
             use std::os::unix::process::CommandExt;
             // SAFETY: signal and setrlimit are async-signal-safe, and the limit outlives the call

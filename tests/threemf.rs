@@ -73,6 +73,34 @@ fn a_3mf_says_what_each_plate_prints() {
 }
 
 #[test]
+fn a_3mf_is_read_once_by_either_moonraker() {
+    use std::os::unix::fs::MetadataExt;
+    let folder = Folder::new();
+    let script = folder.0.join("moonraker/components/file_manager/metadata.py");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(folder.0.join("moonraker/moonraker.py"), "").unwrap();
+    std::fs::write(&script, "# QIDI's").unwrap();
+    let (srv, klippy) = start(folder);
+    send(&srv, "part.3mf", &archive(&[plate(1, 60, ONE_AND_THREE)], &[]), &[]);
+    let first = metadata(&srv, "part.3mf");
+    // what QIDI's Moonraker with Valve Oil's changes marks it with
+    let s = std::fs::metadata(&script).unwrap();
+    let ns = |seconds: i64, ns: i64| seconds * 1_000_000_000 + ns;
+    assert_eq!(first["vo_3mf_extractor"], json!([ns(s.mtime(), s.mtime_nsec()), ns(s.ctime(), s.ctime_nsec()), 8, false]));
+
+    // each reading has an id of its own
+    let folder = srv.stop();
+    drop(klippy);
+    let (srv, klippy) = start(folder);
+    assert_eq!(metadata(&srv, "part.3mf")["uuid"], first["uuid"]);
+    let folder = srv.stop();
+    drop(klippy);
+    std::fs::write(&script, "# QIDI's, changed").unwrap();
+    let (srv, _klippy) = start(folder);
+    srv.until("it is read again", 20, |s| metadata(s, "part.3mf")["uuid"] != first["uuid"]);
+}
+
+#[test]
 fn gcode_names_its_filaments_as_qidis_moonraker_does() {
     let (srv, _klippy) = start(Folder::new());
     send(&srv, "orca.gcode", gcode(100).as_bytes(), &[]);

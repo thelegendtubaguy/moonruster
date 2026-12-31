@@ -10,7 +10,7 @@ use crate::utils::AsyncEvent;
 use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -178,12 +178,26 @@ impl MetadataStorage {
         Ok(())
     }
 
+    /// What read a .3mf, which is read again once this changes. Moonruster reads what QIDI's Moonraker with Valve Oil's
+    /// changes does, so it is that one's stamp of its own metadata.py, and neither reads again what the other has read
+    fn threemf_reader(&self) -> Value {
+        use std::os::unix::fs::MetadataExt;
+        let moonraker = server().get_app_arg("moonraker_py").and_then(|p| p.as_str().map(PathBuf::from)).unwrap_or_default();
+        match std::fs::metadata(moonraker.with_file_name("components/file_manager/metadata.py")) {
+            Ok(s) => {
+                let ns = |seconds: i64, ns: i64| seconds * 1_000_000_000 + ns;
+                json!([ns(s.mtime(), s.mtime_nsec()), ns(s.ctime(), s.ctime_nsec()), s.size(), self.enable_object_proc])
+            }
+            Err(_) => json!("moonruster 1"),
+        }
+    }
+
     fn has_valid_data(&self, fname: &str, path_info: &Map<String, Value>) -> bool {
         if path_info.get("ufp_path").map(|v| !v.is_null()).unwrap_or(false) || path_info.contains_key(READ_AGAIN) {
             return false;
         }
         let md = self.metadata.borrow();
-        if is_3mf(fname) && md.get(fname).is_none_or(|m| m["vo_3mf_extractor"] != threemf::READER) {
+        if is_3mf(fname) && md.get(fname).is_none_or(|m| m["vo_3mf_extractor"] != self.threemf_reader()) {
             return false;
         }
         let default = Arc::new(json!({"size": "", "modified": 0}));
@@ -423,7 +437,7 @@ impl MetadataStorage {
                     });
                     if is_3mf(&fname) {
                         // or it is read again whenever the server starts
-                        md["vo_3mf_extractor"] = json!(threemf::READER);
+                        md["vo_3mf_extractor"] = self.threemf_reader();
                     }
                     self.insert(&fname, md);
                 }
@@ -452,6 +466,8 @@ impl MetadataStorage {
             let pt: f64 = processors.iter().map(|p| p.get("timeout").and_then(|t| t.as_f64()).unwrap_or(0.0)).sum();
             timeout = timeout.max(pt);
         }
+        // from before the reading, so a change meanwhile has it read again
+        let reader = is_3mf(filename).then(|| self.threemf_reader());
         let cfg_path = std::env::temp_dir().join(format!("metacfg-{}.json", uuid::Uuid::new_v4().simple()));
         std::fs::write(&cfg_path, config.to_string())?;
         // a component's replacement METADATA_SCRIPT runs as Moonraker runs it:
@@ -487,6 +503,7 @@ impl MetadataStorage {
         if md.is_empty() {
             return Err(ServerError::bad("Unable to extract metadata"));
         }
+        md.extend(reader.map(|r| ("vo_3mf_extractor".to_string(), r)));
         // the last print of a file that is only read again is still its last print
         let known = self.get(&path).filter(|known| is_3mf(&path) && ["size", "modified"].iter().all(|field| known.get(field) == md.get(*field)));
         for field in ["print_start_time", "job_id"] {

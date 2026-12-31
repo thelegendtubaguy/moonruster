@@ -491,7 +491,7 @@ impl SimplyPrint {
         data.insert("ssid".into(), pub_intf.get("ssid").cloned().unwrap_or(json!("")));
         data.insert("local_ip".into(), pub_intf.get("address").cloned().unwrap_or(json!("Unknown")));
         data.insert("hostname".into(), pub_intf["hostname"].clone());
-        data.insert("core_count".into(), json!(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)));
+        data.insert("core_count".into(), json!(crate::components::machine::cpu_count().unwrap_or(1)));
         if let Some(mem) = cpu.get("total_memory").and_then(|v| v.as_i64()) {
             data.insert("total_memory".into(), json!(mem * 1024));
         }
