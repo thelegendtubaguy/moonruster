@@ -1,5 +1,8 @@
 // Moonruster - Moonraker (Klipper API server) ported to Rust
 
+// what only the Python components and the update manager call
+#![cfg_attr(not(feature = "plugins"), allow(dead_code))]
+
 mod assets;
 mod async_serial;
 mod common;

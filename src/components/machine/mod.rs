@@ -47,6 +47,7 @@ mod providers;
 mod sysinfo;
 
 use providers::*;
+#[cfg(feature = "update-manager")]
 pub(crate) use sysinfo::parse_os_release;
 use sysinfo::*;
 
