@@ -918,7 +918,9 @@ impl JsonRpc {
             }
             Err(e) => {
                 let mut code = e.status_code;
-                if code == 404 {
+                if e.is_exc {
+                    code = -31000;
+                } else if code == 404 {
                     code = -32601;
                 } else if code == 401 {
                     code = -32602;

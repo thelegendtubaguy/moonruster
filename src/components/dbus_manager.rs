@@ -127,7 +127,11 @@ impl DbusManager {
         let msg = conn
             .call_method(Some(bus_name), path, Some(iface), method, body)
             .await
-            .map_err(|e| ServerError::new(e.to_string(), 500))?;
+            .map_err(|e| match e {
+                // the reason alone, as clients get it from Moonraker
+                zbus::Error::MethodError(_, Some(reason), _) => ServerError::exc(reason),
+                e => ServerError::new(e.to_string(), 500),
+            })?;
         msg.body().deserialize::<R>().map_err(|e| ServerError::new(e.to_string(), 500))
     }
 
