@@ -429,7 +429,7 @@ impl Deployer for PackageDeploy {
     }
 
     async fn initialize(&self) -> Map<String, Value> {
-        let storage = self.base.initialize();
+        let storage = self.base.initialize().await;
         *self.available_packages.borrow_mut() = storage
             .get("packages")
             .and_then(|v| v.as_array())

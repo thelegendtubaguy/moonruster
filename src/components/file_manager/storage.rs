@@ -91,7 +91,7 @@ impl MetadataStorage {
             }
         }
         if !del_keys.is_empty() {
-            let ret = self.mddb.delete_batch(&del_keys).unwrap_or_default();
+            let ret = self.mddb.delete_batch_sync(&del_keys).unwrap_or_default();
             self.remove_thumbs(&ret);
             let pruned: Vec<&String> = ret.keys().collect();
             if !pruned.is_empty() {
@@ -206,7 +206,7 @@ impl MetadataStorage {
             }
         }
         if !del.is_empty() {
-            let _ = self.mddb.delete_batch(&del.keys().cloned().collect::<Vec<_>>());
+            let _ = self.mddb.delete_batch(del.keys().cloned().collect());
             self.remove_thumbs(&del);
         }
     }
@@ -214,7 +214,7 @@ impl MetadataStorage {
     pub fn remove_file_metadata(&self, fname: &str) {
         let md = self.take(fname);
         if let Some(md) = md {
-            let _ = self.mddb.pop(fname, Some(Value::Null));
+            let _ = self.mddb.pop(fname);
             let mut m = Map::new();
             m.insert(fname.to_string(), md);
             self.remove_thumbs(&m);
@@ -264,7 +264,7 @@ impl MetadataStorage {
             }
         }
         if !src.is_empty() {
-            let _ = self.mddb.move_batch(&src, &dst);
+            let _ = self.mddb.move_batch(src, dst);
         }
     }
 
@@ -275,14 +275,14 @@ impl MetadataStorage {
         let md = match md {
             None => {
                 if self.take(new).is_some() {
-                    let _ = self.mddb.pop(new, Some(Value::Null));
+                    let _ = self.mddb.pop(new);
                 }
                 return false;
             }
             Some(m) => m,
         };
         self.put(new, md.clone());
-        let _ = self.mddb.move_batch(&[prev.to_string()], &[new.to_string()]);
+        let _ = self.mddb.move_batch(vec![prev.to_string()], vec![new.to_string()]);
         self.move_thumbnails(prev, new, &md).await;
         true
     }

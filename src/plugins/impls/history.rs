@@ -124,7 +124,7 @@ pub fn register(r: &mut Registry) {
         let id = job_id(arg(a, 0, "job_id")?)?;
         let h = a.this::<History>()?;
         crate::plugins::futures::rust_future(async move {
-            match h.get_job(id).map_err(|e| server_error(&e.message, e.status_code))? {
+            match h.get_job(id).await.map_err(|e| server_error(&e.message, e.status_code))? {
                 Some(row) => to_py(&Value::Object(row)),
                 None => Ok(none()),
             }
@@ -133,7 +133,7 @@ pub fn register(r: &mut Registry) {
     r.method(hist!("delete_job"), |a| {
         let id = job_id(arg(a, 0, "job_id")?)?;
         let h = a.this::<History>()?;
-        crate::plugins::futures::rust_future(async move { h.delete_job(id).map(|_| none()).map_err(|e| server_error(&e.message, e.status_code)) })
+        crate::plugins::futures::rust_future(async move { h.delete_job(id).await.map(|_| none()).map_err(|e| server_error(&e.message, e.status_code)) })
     });
     r.method(hist!("tracking_enabled"), |a| Ok(py_bool(a.this::<History>()?.tracking_enabled(arg(a, 0, "check_paused")?.is_true()?))));
     r.method(hist!("register_auxiliary_field"), |a| {

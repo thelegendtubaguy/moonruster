@@ -315,7 +315,7 @@ impl Component for WebcamManager {
         }
         let mut all_uids: Vec<String> = self.webcams.borrow().values().map(|w| w.uid()).collect();
         let db = srv.database();
-        let db_cams = db.get_item_sync("webcams", None, Some(json!({}))).unwrap_or(json!({}));
+        let db_cams = db.get_item("webcams", None, Some(json!({}))).await.unwrap_or(json!({}));
         let mut ro_info = Vec::new();
         if let Some(cams) = db_cams.as_object() {
             for (uid, data) in cams {
@@ -335,7 +335,7 @@ impl Component for WebcamManager {
                     }
                 };
                 if all_uids.contains(uid) {
-                    let _ = db.delete_item_sync("webcams", &json!(uid));
+                    let _ = db.delete_item("webcams", &json!(uid));
                     webcam.fields.borrow_mut().insert("uid".into(), json!(self.get_guaranteed_uuid()));
                     self.save_cam(&webcam, false);
                     ro_info.push(format!("Detected webcam UID collision: {}", uid));
@@ -422,7 +422,7 @@ impl WebcamManager {
         data.insert("location".into(), cam.get("location"));
         data.insert("rotation".into(), cam.get("rotation"));
         data.insert("extra_data".into(), cam.get("extra_data"));
-        let _ = server().database().insert_item_sync("webcams", &json!(cam.uid()), Value::Object(data));
+        let _ = server().database().insert_item("webcams", &json!(cam.uid()), Value::Object(data));
     }
 
     fn get_guaranteed_uuid(&self) -> String {
@@ -501,7 +501,7 @@ impl WebcamManager {
             }
             data = cam.as_dict();
             self.webcams.borrow_mut().shift_remove(&cam.name());
-            let _ = server().database().delete_item_sync("webcams", &json!(cam.uid()));
+            let _ = server().database().delete_item("webcams", &json!(cam.uid())).await;
         }
         if rt != RequestType::GET {
             server().send_event("webcam:webcams_changed", vec![json!({"webcams": self.list_webcams()})]);

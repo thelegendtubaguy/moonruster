@@ -563,7 +563,7 @@ impl Deployer for NetDeploy {
     }
 
     async fn initialize(&self) -> Map<String, Value> {
-        let storage = self.app.initialize();
+        let storage = self.app.initialize().await;
         let srv = server();
         let fm = srv.get::<crate::components::file_manager::FileManager>();
         let path_str = self.app.path.display().to_string();

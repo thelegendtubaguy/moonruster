@@ -56,8 +56,8 @@ impl BaseDeploy {
         }
     }
 
-    pub fn initialize(&self) -> Map<String, Value> {
-        let storage = self.cmd_helper.umdb.get(&self.name, json!({})).as_object().cloned().unwrap_or_default();
+    pub async fn initialize(&self) -> Map<String, Value> {
+        let storage = self.cmd_helper.umdb.get(&self.name, json!({})).await.unwrap_or_default().as_object().cloned().unwrap_or_default();
         self.last_refresh_time.set(storage.get("last_refresh_time").and_then(|v| v.as_f64()).unwrap_or(0.0));
         *self.last_cfg_hash.borrow_mut() =
             storage.get("last_config_hash").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -153,7 +153,7 @@ pub trait Deployer {
         None
     }
     async fn initialize(&self) -> Map<String, Value> {
-        self.base().initialize()
+        self.base().initialize().await
     }
     async fn refresh(&self) -> Result<(), ServerError> {
         Ok(())

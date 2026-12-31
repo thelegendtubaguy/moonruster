@@ -1,10 +1,78 @@
-// Async wrappers matching the Python API
+// The database as the components use it
+//
+// What returns a DbResult runs on the database's thread. The rest (*_sync and
+// the registrations) is for startup and for Python components.
 
 use super::*;
 
 impl MoonrakerDatabase {
-    pub async fn insert_item(&self, namespace: &str, key: &Value, value: Value) -> Result<(), ServerError> {
-        self.insert_item_sync(namespace, key, value)
+    /// Runs statements on the database's thread, after those asked for before.
+    /// Awaiting the result waits for them. Dropping it leaves them to be done
+    pub fn run<T: Send + 'static>(&self, f: impl FnOnce(&mut SqlProvider) -> Result<T, ServerError> + Send + 'static) -> DbResult<T> {
+        self.db.run(f)
+    }
+
+    /// Waits until everything asked for so far is done
+    pub async fn flush(&self) {
+        let _ = self.run(|_| Ok(())).await;
+    }
+
+    pub fn insert_item(&self, namespace: &str, key: &Value, value: Value) -> DbResult<()> {
+        let (ns, key) = (namespace.to_string(), key.clone());
+        self.run(move |p| p.insert_item(&ns, &key, value))
+    }
+
+    pub fn delete_item(&self, namespace: &str, key: &Value) -> DbResult<Value> {
+        let (ns, key) = (namespace.to_string(), key.clone());
+        self.run(move |p| p.delete_item(&ns, &key))
+    }
+
+    pub fn get_item(&self, namespace: &str, key: Option<&Value>, default: Option<Value>) -> DbResult<Value> {
+        let (ns, key) = (namespace.to_string(), key.cloned());
+        self.run(move |p| p.get_item(&ns, key.as_ref(), default))
+    }
+
+    /// A statement's rows as JSON objects, see SqlProvider::query
+    pub fn sql_query(&self, sql: &str, params: Vec<rusqlite::types::Value>) -> DbResult<Vec<Map<String, Value>>> {
+        let sql = sql.to_string();
+        self.run(move |p| p.query(&sql, &params))
+    }
+
+    /// Executes a statement and gives (rowcount, lastrowid)
+    pub fn sql_execute(&self, sql: &str, params: Vec<rusqlite::types::Value>) -> DbResult<(usize, i64)> {
+        let sql = sql.to_string();
+        self.run(move |p| p.execute(&sql, &params))
+    }
+
+    pub fn sql_executemany(&self, sql: &str, params: Vec<Vec<rusqlite::types::Value>>) -> DbResult<usize> {
+        let sql = sql.to_string();
+        self.run(move |p| p.execute_many(&sql, &params))
+    }
+
+    // ***** For startup, on the calling thread *****
+
+    pub fn insert_item_sync(&self, namespace: &str, key: &Value, value: Value) -> Result<(), ServerError> {
+        self.db.call(|p| p.insert_item(namespace, key, value))
+    }
+
+    pub fn delete_item_sync(&self, namespace: &str, key: &Value) -> Result<Value, ServerError> {
+        self.db.call(|p| p.delete_item(namespace, key))
+    }
+
+    pub fn get_item_sync(&self, namespace: &str, key: Option<&Value>, default: Option<Value>) -> Result<Value, ServerError> {
+        self.db.call(|p| p.get_item(namespace, key, default))
+    }
+
+    pub fn get_namespace(&self, namespace: &str, must_exist: bool) -> Result<Map<String, Value>, ServerError> {
+        self.db.call(|p| p.get_namespace(namespace, must_exist))
+    }
+
+    pub fn sql_execute_sync(&self, sql: &str, params: &[rusqlite::types::Value]) -> Result<(usize, i64), ServerError> {
+        self.db.call(|p| p.execute(sql, params))
+    }
+
+    pub fn sql_executemany_sync(&self, sql: &str, params: &[Vec<rusqlite::types::Value>]) -> Result<usize, ServerError> {
+        self.db.call(|p| p.execute_many(sql, params))
     }
 
     pub fn register_local_namespace(self: &Rc<Self>, namespace: &str, forbidden: bool, parse_keys: bool) -> Result<NamespaceWrapper, ServerError> {
@@ -12,7 +80,7 @@ impl MoonrakerDatabase {
             return Err(ServerError::bad(format!("Namespace '{}' already registered", namespace)));
         }
         self.registered_namespaces.borrow_mut().insert(namespace.to_string());
-        self.namespaces.borrow_mut().insert(namespace.to_string());
+        self.db.call(|p| p.namespaces.insert(namespace.to_string()));
         if forbidden {
             if !self.forbidden_namespaces.borrow().contains(namespace) {
                 self.forbidden_namespaces.borrow_mut().insert(namespace.to_string());
@@ -28,7 +96,7 @@ impl MoonrakerDatabase {
     }
 
     pub fn wrap_namespace(self: &Rc<Self>, namespace: &str, parse_keys: bool) -> Result<NamespaceWrapper, ServerError> {
-        if !self.namespaces.borrow().contains(namespace) {
+        if !self.db.call(|p| p.namespaces.contains(namespace)) {
             return Err(ServerError::new(format!("Namespace '{}' not found", namespace), 404));
         }
         Ok(NamespaceWrapper { namespace: namespace.to_string(), db: self.clone(), parse_keys })
@@ -47,8 +115,7 @@ impl MoonrakerDatabase {
     }
 
     pub fn wipe_local_namespace(&self, namespace: &str) -> Result<(), ServerError> {
-        self.clear_namespace(namespace)?;
-        self.drop_empty_namespace(namespace)?;
+        self.db.call(|p| p.clear_namespace(namespace).and_then(|_| p.drop_empty_namespace(namespace)))?;
         self.unregister_local_namespace(namespace);
         Ok(())
     }
@@ -67,7 +134,7 @@ impl MoonrakerDatabase {
             return Err(ServerError::bad("Table registration must occur during during init."));
         }
         let prototype = cleandoc(&table_def.prototype());
-        let (detected_proto, version) = if self.tables.borrow().contains(&name) {
+        let (detected_proto, version) = if self.has_table(&name) {
             log::info!("Found registered table {}", name);
             if name == NAMESPACE_TABLE || name == REGISTRATION_TABLE {
                 return Err(ServerError::bad(format!("Cannot register table '{}', it is reserved", name)));
@@ -92,116 +159,6 @@ impl MoonrakerDatabase {
         Ok(())
     }
 
-    /// Execute a statement returning rows as json objects.  Columns are
-    /// converted according to their declared types.
-    pub fn sql_query(&self, sql: &str, params: &[rusqlite::types::Value]) -> Result<Vec<Map<String, Value>>, ServerError> {
-        let conn = self.conn.borrow();
-        let mut stmt = conn.prepare(sql)?;
-        let cols: Vec<(String, Option<String>)> =
-            stmt.columns().iter().map(|c| (c.name().to_string(), c.decl_type().map(String::from))).collect();
-        let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            let mut m = Map::new();
-            for (i, (name, dt)) in cols.iter().enumerate() {
-                m.insert(name.clone(), column_to_json(row.get_ref(i)?, dt.as_deref()));
-            }
-            out.push(m);
-        }
-        Ok(out)
-    }
-
-    /// Execute a statement, returning (rowcount, lastrowid)
-    pub fn sql_execute(&self, sql: &str, params: &[rusqlite::types::Value]) -> Result<(usize, i64), ServerError> {
-        let n = self.with_commit(|c| c.execute(sql, rusqlite::params_from_iter(params.iter())))?;
-        Ok((n, self.conn.borrow().last_insert_rowid()))
-    }
-
-    pub fn sql_executemany(&self, sql: &str, params: &[Vec<rusqlite::types::Value>]) -> Result<usize, ServerError> {
-        Ok(self.with_commit(|tx| {
-            let mut stmt = tx.prepare(sql)?;
-            let mut total = 0;
-            for p in params {
-                total += stmt.execute(rusqlite::params_from_iter(p.iter()))?;
-            }
-            Ok(total)
-        })?)
-    }
-
-    pub fn compact_database(&self) -> Result<Value, ServerError> {
-        if self.restored.get() {
-            return Err(ServerError::bad("Cannot compact restored database, awaiting restart"));
-        }
-        let cur_size = std::fs::metadata(&self.sql_db).map(|m| m.len()).unwrap_or(0);
-        self.conn.borrow().execute_batch("VACUUM")?;
-        let new_size = std::fs::metadata(&self.sql_db).map(|m| m.len()).unwrap_or(0);
-        Ok(json!({"previous_size": cur_size, "new_size": new_size}))
-    }
-
-    pub fn backup_database(&self, bkp_path: &Path) -> Result<(), ServerError> {
-        if self.restored.get() {
-            return Err(ServerError::bad("Cannot backup restored database, awaiting restart"));
-        }
-        if let Some(parent) = bkp_path.parent() {
-            if !parent.exists() {
-                std::fs::create_dir_all(parent)?;
-            } else if bkp_path.exists() {
-                std::fs::remove_file(bkp_path)?;
-            }
-        }
-        let mut dst = Connection::open(bkp_path)?;
-        let conn = self.conn.borrow();
-        let backup = rusqlite::backup::Backup::new(&conn, &mut dst)?;
-        backup.run_to_completion(100, std::time::Duration::from_millis(0), None)?;
-        Ok(())
-    }
-
-    pub fn restore_database(&self, restore_path: &Path) -> Result<Value, ServerError> {
-        if self.restored.get() {
-            return Err(ServerError::bad("Database already restored"));
-        }
-        if !restore_path.is_file() {
-            return Err(ServerError::bad(format!("Restoration File {} does not exist", restore_path.display())));
-        }
-        let src = Connection::open(restore_path)?;
-        let tables: Vec<String> = {
-            let mut stmt = src.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            rows.filter_map(|r| r.ok()).collect()
-        };
-        if !tables.iter().any(|t| t == NAMESPACE_TABLE) {
-            return Err(ServerError::bad(format!("Invalid database for restoration, missing table '{}'", NAMESPACE_TABLE)));
-        }
-        let missing: Vec<String> = self.tables.borrow().iter().filter(|t| !tables.contains(t)).cloned().collect();
-        if !missing.is_empty() {
-            log::info!("Database to restore missing tables: {:?}", missing);
-        }
-        let namespaces: Vec<String> = {
-            let mut stmt = src.prepare(&format!("SELECT DISTINCT namespace FROM {}", NAMESPACE_TABLE))?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            rows.filter_map(|r| r.ok()).collect()
-        };
-        let missing_ns: Vec<String> = self.namespaces.borrow().iter().filter(|n| !namespaces.contains(n)).cloned().collect();
-        if !missing_ns.is_empty() {
-            log::info!("Database to restore missing namespaces: {:?}", missing_ns);
-        }
-        {
-            let mut conn = self.conn.borrow_mut();
-            let backup = rusqlite::backup::Backup::new(&src, &mut conn)?;
-            backup.run_to_completion(100, std::time::Duration::from_millis(0), None)?;
-        }
-        self.restored.set(true);
-        Ok(json!({"restored_tables": tables, "restored_namespaces": namespaces}))
-    }
-
-    pub fn tables(&self) -> Vec<String> {
-        self.tables.borrow().iter().cloned().collect()
-    }
-
-    pub fn namespaces(&self) -> Vec<String> {
-        self.namespaces.borrow().iter().cloned().collect()
-    }
-
     pub fn registered_namespaces(&self) -> Vec<String> {
         self.registered_namespaces.borrow().iter().cloned().collect()
     }
@@ -212,5 +169,65 @@ impl MoonrakerDatabase {
 
     pub fn forbidden_namespaces(&self) -> Vec<String> {
         self.forbidden_namespaces.borrow().iter().cloned().collect()
+    }
+}
+
+/// SqliteProvider's calls for Python components, on the calling thread
+#[cfg(feature = "plugins")]
+impl MoonrakerDatabase {
+    pub fn update_item_sync(&self, ns: &str, key: &Value, value: Value) -> Result<(), ServerError> {
+        self.db.call(|p| p.update_item(ns, key, value))
+    }
+    pub fn insert_batch_sync(&self, ns: &str, records: &Map<String, Value>) -> Result<(), ServerError> {
+        self.db.call(|p| p.insert_batch(ns, records))
+    }
+    pub fn sync_namespace_sync(&self, ns: &str, values: &Map<String, Value>) -> Result<(), ServerError> {
+        self.db.call(|p| p.sync_namespace(ns, values))
+    }
+    pub fn move_batch_sync(&self, ns: &str, source: &[String], dest: &[String]) -> Result<(), ServerError> {
+        self.db.call(|p| p.move_batch(ns, source, dest))
+    }
+    pub fn delete_batch_sync(&self, ns: &str, keys: &[String]) -> Result<Map<String, Value>, ServerError> {
+        self.db.call(|p| p.delete_batch(ns, keys))
+    }
+    pub fn get_batch_sync(&self, ns: &str, keys: &[String]) -> Result<Map<String, Value>, ServerError> {
+        self.db.call(|p| p.get_batch(ns, keys))
+    }
+    pub fn clear_namespace(&self, ns: &str) -> Result<(), ServerError> {
+        self.db.call(|p| p.clear_namespace(ns))
+    }
+    pub fn drop_empty_namespace(&self, ns: &str) -> Result<(), ServerError> {
+        self.db.call(|p| p.drop_empty_namespace(ns))
+    }
+    pub fn get_namespace_length(&self, ns: &str) -> Result<i64, ServerError> {
+        self.db.call(|p| p.get_namespace_length(ns))
+    }
+    pub fn get_namespace_keys(&self, ns: &str) -> Result<Vec<String>, ServerError> {
+        self.db.call(|p| p.get_namespace_keys(ns))
+    }
+    pub fn get_namespace_values(&self, ns: &str) -> Result<Vec<Value>, ServerError> {
+        self.db.call(|p| p.get_namespace_values(ns))
+    }
+    pub fn get_namespace_items(&self, ns: &str) -> Result<Vec<(String, Value)>, ServerError> {
+        self.db.call(|p| p.get_namespace_items(ns))
+    }
+    pub fn compact_database(&self) -> Result<Value, ServerError> {
+        self.db.call(|p| p.compact_database())
+    }
+    pub fn backup_database(&self, path: &Path) -> Result<(), ServerError> {
+        self.db.call(|p| p.backup_database(path))
+    }
+    pub fn restore_database(&self, path: &Path) -> Result<Value, ServerError> {
+        self.db.call(|p| p.restore_database(path))
+    }
+    pub fn tables(&self) -> Vec<String> {
+        self.db.call(|p| p.tables.iter().cloned().collect())
+    }
+    pub fn namespaces(&self) -> Vec<String> {
+        self.db.call(|p| p.namespaces.iter().cloned().collect())
+    }
+    /// Its thread runs. Before that calls run in place
+    pub fn is_alive(&self) -> bool {
+        self.db.is_running()
     }
 }

@@ -71,7 +71,7 @@ impl SqlTableDefinition for UserSqlDefinition {
             }
         }
         for u in vals {
-            db.sql_execute(
+            db.sql_execute_sync(
                 &format!("INSERT OR IGNORE INTO {} VALUES(?,?,?,?,?,?,?,?)", USER_TABLE),
                 &user_params(&u),
             )?;
@@ -140,7 +140,7 @@ impl Component for Authorization {
     }
     async fn component_init(self: Rc<Self>) -> Result<(), ServerError> {
         let db = server().database();
-        let rows = db.sql_query(&format!("SELECT * FROM {}", USER_TABLE), &[])?;
+        let rows = db.sql_query(&format!("SELECT * FROM {}", USER_TABLE), vec![]).await?;
         {
             let mut users = self.users.borrow_mut();
             for r in rows {
@@ -150,7 +150,7 @@ impl Component for Authorization {
             }
         }
         if self.initialize_users() {
-            self.sync_user_table()?;
+            self.sync_user_table().await?;
         }
         let a = Rc::downgrade(&self);
         self.prune_task.set(spawn(async move {
@@ -337,20 +337,20 @@ impl Authorization {
         Ok(auth)
     }
 
-    fn sync_user(&self, username: &str) -> Result<(), ServerError> {
+    async fn sync_user(&self, username: &str) -> Result<(), ServerError> {
         let user = self.users.borrow().get(username).cloned().ok_or_else(|| ServerError::bad("Unknown user"))?;
-        server().database().sql_execute(&format!("REPLACE INTO {} VALUES(?,?,?,?,?,?,?,?)", USER_TABLE), &user_params(&user))?;
+        server().database().sql_execute(&format!("REPLACE INTO {} VALUES(?,?,?,?,?,?,?,?)", USER_TABLE), user_params(&user)).await?;
         Ok(())
     }
 
-    fn sync_user_table(&self) -> Result<(), ServerError> {
+    async fn sync_user_table(&self) -> Result<(), ServerError> {
         let db = server().database();
-        db.sql_execute(&format!("DELETE FROM {}", USER_TABLE), &[])?;
         let params: Vec<Vec<rusqlite::types::Value>> = self.users.borrow().values().map(user_params).collect();
+        db.sql_execute(&format!("DELETE FROM {}", USER_TABLE), vec![]).await?;
         if params.is_empty() {
             return Ok(());
         }
-        db.sql_executemany(&format!("INSERT INTO {} VALUES(?,?,?,?,?,?,?,?)", USER_TABLE), &params)?;
+        db.sql_executemany(&format!("INSERT INTO {} VALUES(?,?,?,?,?,?,?,?)", USER_TABLE), params).await?;
         Ok(())
     }
 
@@ -397,7 +397,7 @@ impl Authorization {
             if let Some(u) = self.users.borrow_mut().get_mut(API_USER) {
                 u.password = key;
             }
-            self.sync_user(API_USER)?;
+            self.sync_user(API_USER).await?;
         }
         Ok(json!(self.api_key.borrow().clone()))
     }
@@ -454,7 +454,7 @@ impl Authorization {
         if let Some(id) = jwk_id {
             self.public_jwks.borrow_mut().remove(&id);
         }
-        self.sync_user(&username)?;
+        self.sync_user(&username).await?;
         Self::delayed_event("authorization:user_logged_out", username.clone());
         Ok(json!({"username": username, "action": "user_logged_out"}))
     }
@@ -538,7 +538,7 @@ impl Authorization {
         if let Some(u) = self.users.borrow_mut().get_mut(&username) {
             u.password = new_hashed;
         }
-        self.sync_user(&username)?;
+        self.sync_user(&username).await?;
         Ok(json!({"username": username, "action": "user_password_reset"}))
     }
 
@@ -579,7 +579,7 @@ impl Authorization {
             user_info.salt = hex::encode(&salt);
             user_info.source = source.clone();
             self.users.borrow_mut().insert(username.clone(), user_info.clone());
-            self.sync_user(&username)?;
+            self.sync_user(&username).await?;
         } else {
             user_info = self
                 .users
@@ -609,7 +609,7 @@ impl Authorization {
                 user_info.jwt_secret = Some(hex::encode(seed));
                 user_info.jwk_id = Some(jwk_id.clone());
                 self.users.borrow_mut().insert(username.clone(), user_info.clone());
-                self.sync_user(&username)?;
+                self.sync_user(&username).await?;
                 self.public_jwks.borrow_mut().insert(jwk_id.clone(), Self::generate_public_jwk(&key));
                 (key, jwk_id)
             }
@@ -661,7 +661,8 @@ impl Authorization {
         self.users.borrow_mut().shift_remove(&username);
         server()
             .database()
-            .sql_execute(&format!("DELETE FROM {} WHERE username = ?", USER_TABLE), &[rusqlite::types::Value::Text(username.clone())])?;
+            .sql_execute(&format!("DELETE FROM {} WHERE username = ?", USER_TABLE), vec![rusqlite::types::Value::Text(username.clone())])
+            .await?;
         Self::delayed_event("authorization:user_deleted", username.clone());
         Ok(json!({"username": username, "action": "user_deleted"}))
     }

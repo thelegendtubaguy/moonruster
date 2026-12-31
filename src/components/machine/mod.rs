@@ -873,7 +873,7 @@ impl Machine {
             return;
         }
         let db = srv.database();
-        let mut info = db.get_item_sync("moonraker", Some(&json!("usb_id_req_info")), Some(json!({}))).unwrap_or(json!({}));
+        let mut info = db.get_item("moonraker", Some(&json!("usb_id_req_info")), Some(json!({}))).await.unwrap_or(json!({}));
         let etag = info.as_object_mut().and_then(|o| o.shift_remove("etag"));
         let last_modified = info.as_object_mut().and_then(|o| o.shift_remove("last_modified"));
         let mut headers = vec![("Accept".to_string(), "text/plain".to_string())];
@@ -905,7 +905,7 @@ impl Machine {
                 o.insert("last_modified".into(), json!(l));
             }
         }
-        let _ = db.insert_item_sync("moonraker", &json!("usb_id_req_info"), info);
+        let _ = db.insert_item("moonraker", &json!("usb_id_req_info"), info);
         log::info!("Writing usb.ids file...");
         if let Some(p) = usb_ids_path.parent() {
             let _ = std::fs::create_dir_all(p);

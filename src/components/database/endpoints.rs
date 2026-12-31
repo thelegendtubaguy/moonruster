@@ -12,7 +12,7 @@ impl MoonrakerDatabase {
             return Err(ServerError::bad("Cannot compact when Klipper is printing"));
         }
         let _g = self.backup_lock.lock().await;
-        self.compact_database()
+        self.run(|p| p.compact_database()).await
     }
 
     pub(super) fn check_backup_name(&self, db_name: &str) -> Result<PathBuf, ServerError> {
@@ -35,7 +35,8 @@ impl MoonrakerDatabase {
             let suffix = crate::utils::local_strftime("%Y%m%d-%H%M%S");
             let db_name = req.get_str_or("filename", &format!("sqldb-backup-{}.db", suffix));
             bkp_path = self.check_backup_name(&db_name)?;
-            self.backup_database(&bkp_path)?;
+            let path = bkp_path.clone();
+            self.run(move |p| p.backup_database(&path)).await?;
         } else if rt == RequestType::DELETE {
             let db_name = req.get_str("filename")?;
             bkp_path = self.check_backup_name(&db_name)?;
@@ -56,14 +57,15 @@ impl MoonrakerDatabase {
         let _g = self.backup_lock.lock().await;
         let db_name = req.get_str("filename")?;
         let restore_path = self.check_backup_name(&db_name)?;
-        let info = self.restore_database(&restore_path)?;
+        let info = self.run(move |p| p.restore_database(&restore_path)).await?;
         server().restart(Some(0.1));
         Ok(info)
     }
 
     pub(super) async fn handle_list_request(self: Rc<Self>, req: WebRequest) -> ApiResult {
         let path = req.get_endpoint().to_string();
-        let mut ns_list: Vec<String> = self.namespaces();
+        let (mut ns_list, tables): (Vec<String>, Vec<String>) =
+            self.run(|p| Ok((p.namespaces.iter().cloned().collect(), p.tables.iter().cloned().collect()))).await?;
         let bkp_dir = self.get_backup_dir();
         let mut backups = Vec::new();
         if bkp_dir.is_dir() {
@@ -80,7 +82,7 @@ impl MoonrakerDatabase {
             ns_list.retain(|n| !fb.contains(n));
             Ok(json!({"namespaces": ns_list, "backups": backups}))
         } else {
-            Ok(json!({"namespaces": ns_list, "backups": backups, "tables": self.tables()}))
+            Ok(json!({"namespaces": ns_list, "backups": backups, "tables": tables}))
         }
     }
 
@@ -101,7 +103,7 @@ impl MoonrakerDatabase {
                     crate::pyfmt::py_type_name(&key)
                 )));
             }
-            val = self.get_item_sync(&namespace, if key.is_null() { None } else { Some(&key) }, None)?;
+            val = self.get_item(&namespace, if key.is_null() { None } else { Some(&key) }, None).await?;
         } else {
             if self.protected_namespaces.borrow().contains(&namespace) && !is_debug {
                 return Err(ServerError::new(format!("Write access to namespace '{}' is forbidden", namespace), 403));
@@ -115,10 +117,16 @@ impl MoonrakerDatabase {
             }
             if req_type == RequestType::POST {
                 val = req.get("value")?;
-                self.insert_item_sync(&namespace, &key, val.clone())?;
+                self.insert_item(&namespace, &key, val.clone()).await?;
             } else if req_type == RequestType::DELETE {
-                val = self.delete_item_sync(&namespace, &key)?;
-                self.drop_empty_namespace(&namespace)?;
+                let (ns, k) = (namespace.clone(), key.clone());
+                val = self
+                    .run(move |p| {
+                        let val = p.delete_item(&ns, &k)?;
+                        p.drop_empty_namespace(&ns)?;
+                        Ok(val)
+                    })
+                    .await?;
             } else {
                 return Err(ServerError::bad(format!("Invalid request type {}", req_type)));
             }
@@ -131,7 +139,7 @@ impl MoonrakerDatabase {
                 dc.insert(name, json!(cur + 1));
             }
             let dc = Value::Object(self.debug_counter.borrow().clone());
-            self.insert_item_sync("database", &json!("debug_counter"), dc.clone())?;
+            self.insert_item("database", &json!("debug_counter"), dc.clone()).await?;
             server().add_log_rollover_item(
                 "database_debug_counter",
                 &format!("Database Debug Counter: {}", crate::pyfmt::py_repr(&dc)),
@@ -143,10 +151,13 @@ impl MoonrakerDatabase {
 
     pub(super) async fn handle_table_request(self: Rc<Self>, req: WebRequest) -> ApiResult {
         let table = req.get_str("table")?;
-        if !self.tables.borrow().contains(&table) {
-            return Err(ServerError::new(format!("Table name '{}' does not exist", table), 404));
-        }
-        let rows = self.sql_query(&format!("SELECT rowid, * FROM {}", table), &[])?;
+        let name = table.clone();
+        let rows = self
+            .run(move |p| match p.tables.contains(&name) {
+                true => p.query(&format!("SELECT rowid, * FROM {}", name), &[]),
+                false => Err(ServerError::new(format!("Table name '{}' does not exist", name), 404)),
+            })
+            .await?;
         Ok(json!({"table_name": table, "rows": rows}))
     }
 }

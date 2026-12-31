@@ -584,7 +584,7 @@ impl Deployer for PythonDeploy {
     }
 
     async fn initialize(&self) -> Map<String, Value> {
-        let storage = self.app.initialize();
+        let storage = self.app.initialize().await;
         let s = |k: &str| storage.get(k).and_then(|v| v.as_str()).unwrap_or("?").to_string();
         {
             let mut st = self.st.borrow_mut();

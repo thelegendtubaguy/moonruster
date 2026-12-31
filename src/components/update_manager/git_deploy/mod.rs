@@ -120,7 +120,7 @@ impl Deployer for GitDeploy {
     }
 
     async fn initialize(&self) -> Map<String, Value> {
-        let storage = self.app.initialize();
+        let storage = self.app.initialize().await;
         self.repo.restore_state(&storage);
         self.app.is_valid.set(self.repo.is_valid());
         if !self.app.base.needs_refresh(false) {

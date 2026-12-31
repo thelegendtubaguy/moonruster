@@ -246,8 +246,8 @@ impl AppDeploy {
         Ok(())
     }
 
-    pub fn initialize(&self) -> Map<String, Value> {
-        let storage = self.base.initialize();
+    pub async fn initialize(&self) -> Map<String, Value> {
+        let storage = self.base.initialize().await;
         if let Some(pv) = storage.get("pip_version_info").and_then(|v| v.as_array()) {
             if pv.len() >= 3 {
                 let info = PipVersionInfo {

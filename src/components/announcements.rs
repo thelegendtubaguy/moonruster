@@ -55,10 +55,10 @@ impl EntryManager {
         }))
     }
 
-    fn initialize(self: &Rc<Self>) {
+    async fn initialize(self: &Rc<Self>) {
         let mut last_key = String::new();
         let curtime = utcnow_naive_ts();
-        for (key, mut entry) in self.db.items() {
+        for (key, mut entry) in self.db.items().await.unwrap_or_default() {
             last_key = key.clone();
             let aid = entry.get("entry_id").map(crate::pyfmt::py_str).unwrap_or_default();
             self.entry_id_map.borrow_mut().insert(aid, key.clone());
@@ -87,7 +87,7 @@ impl EntryManager {
         let h = spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs_f64(delay.max(0.0))).await;
             if let Some(em) = em.upgrade() {
-                em.wake_dismissed(&k);
+                em.wake_dismissed(&k).await;
             }
         });
         if let Some(old) = self.dismiss_handles.borrow_mut().insert(key.to_string(), h) {
@@ -95,8 +95,8 @@ impl EntryManager {
         }
     }
 
-    fn list_entries(&self, include_dismissed: bool) -> Vec<Value> {
-        let mut vals = self.db.values();
+    async fn list_entries(&self, include_dismissed: bool) -> Vec<Value> {
+        let mut vals = self.db.values().await.unwrap_or_default();
         vals.sort_by(|a, b| {
             let da = a.get("date").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let db = b.get("date").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -120,23 +120,23 @@ impl EntryManager {
         let _ = self.db.insert(&key, entry);
     }
 
-    fn remove_entry(&self, id: &str) -> Result<Value, ServerError> {
+    async fn remove_entry(&self, id: &str) -> Result<Value, ServerError> {
         let key = self
             .entry_id_map
             .borrow_mut()
             .remove(id)
             .ok_or_else(|| ServerError::bad(format!("No key matching entry id: {}", id)))?;
-        Ok(self.db.pop(&key, Some(Value::Null)).unwrap_or(Value::Null))
+        Ok(self.db.pop(&key).await.unwrap_or(Value::Null))
     }
 
-    fn dismiss_entry(self: &Rc<Self>, id: &str, wake_time: Option<i64>) -> Result<(), ServerError> {
+    async fn dismiss_entry(self: &Rc<Self>, id: &str, wake_time: Option<i64>) -> Result<(), ServerError> {
         let key = self
             .entry_id_map
             .borrow()
             .get(id)
             .cloned()
             .ok_or_else(|| ServerError::bad(format!("No key matching entry id: {}", id)))?;
-        let mut entry = self.db.get_strict(&key)?;
+        let mut entry = self.db.get_strict(&key).await?;
         if entry.get("dismissed").and_then(|v| v.as_bool()).unwrap_or(false) {
             return Ok(());
         }
@@ -152,9 +152,9 @@ impl EntryManager {
         Ok(())
     }
 
-    fn wake_dismissed(&self, key: &str) {
+    async fn wake_dismissed(&self, key: &str) {
         self.dismiss_handles.borrow_mut().remove(key);
-        let mut entry = self.db.get(key, Value::Null);
+        let mut entry = self.db.get(key, Value::Null).await.unwrap_or(Value::Null);
         if entry.is_null() || !entry.get("dismissed").and_then(|v| v.as_bool()).unwrap_or(false) {
             return;
         }
@@ -178,15 +178,15 @@ impl EntryManager {
             }
         }
         if !del.is_empty() {
-            let _ = self.db.delete_batch(&del);
+            let _ = self.db.delete_batch(del);
             return true;
         }
         false
     }
 
-    fn prune_by_feed(&self, feed: &str) -> bool {
+    async fn prune_by_feed(&self, feed: &str) -> bool {
         let mut del = Vec::new();
-        for e in self.list_entries(true) {
+        for e in self.list_entries(true).await {
             if e.get("feed").and_then(|v| v.as_str()).map(|f| f.to_lowercase() == feed).unwrap_or(false) {
                 let id = e.get("entry_id").map(crate::pyfmt::py_str).unwrap_or_default();
                 if let Some(k) = self.entry_id_map.borrow_mut().remove(&id) {
@@ -195,7 +195,7 @@ impl EntryManager {
             }
         }
         if !del.is_empty() {
-            let _ = self.db.delete_batch(&del);
+            let _ = self.db.delete_batch(del);
             return true;
         }
         false
@@ -238,10 +238,11 @@ impl RssFeed {
         })
     }
 
-    fn initialize(&self) {
+    async fn initialize(&self) {
         let v = server()
             .database()
-            .get_item_sync("moonraker", Some(&json!(format!("announcements.{}.etag", self.name))), Some(Value::Null))
+            .get_item("moonraker", Some(&json!(format!("announcements.{}.etag", self.name))), Some(Value::Null))
+            .await
             .unwrap_or(Value::Null);
         *self.etag.borrow_mut() = v.as_str().map(String::from);
     }
@@ -283,10 +284,10 @@ impl RssFeed {
         let key = json!(format!("announcements.{}.etag", self.name));
         match etag {
             Some(e) => {
-                let _ = db.insert_item_sync("moonraker", &key, json!(e));
+                let _ = db.insert_item("moonraker", &key, json!(e));
             }
             None => {
-                let _ = db.delete_item_sync("moonraker", &key);
+                let _ = db.delete_item("moonraker", &key);
             }
         }
         resp.text()
@@ -414,7 +415,8 @@ impl Component for Announcements {
     async fn component_init(self: Rc<Self>) -> Result<(), ServerError> {
         let stored = server()
             .database()
-            .get_item_sync("moonraker", Some(&json!("announcements.stored_feeds")), Some(json!([])))
+            .get_item("moonraker", Some(&json!("announcements.stored_feeds")), Some(json!([])))
+            .await
             .unwrap_or(json!([]));
         let stored: Vec<String> = stored.as_array().map(|a| a.iter().map(crate::pyfmt::py_str).collect()).unwrap_or_default();
         *self.stored_feeds.borrow_mut() = stored.clone();
@@ -425,9 +427,10 @@ impl Component for Announcements {
         }
         {
             let _g = self.request_lock.lock().await;
-            self.entry_mgr.initialize();
-            for sub in self.subscriptions.borrow().values() {
-                sub.initialize();
+            self.entry_mgr.initialize().await;
+            let subs: Vec<Rc<RssFeed>> = self.subscriptions.borrow().values().cloned().collect();
+            for sub in subs {
+                sub.initialize().await;
             }
         }
         let a = Rc::downgrade(&self);
@@ -508,7 +511,7 @@ impl Announcements {
             changed |= sub.update_entries(self).await;
         }
         if changed {
-            let entries = self.entry_mgr.list_entries(true);
+            let entries = self.entry_mgr.list_entries(true).await;
             server().send_event("announcements:entries_updated", vec![json!({"entries": entries})]);
         }
     }
@@ -517,14 +520,14 @@ impl Announcements {
         let _g = self.request_lock.lock().await;
         let id = req.get_str("entry_id")?;
         let wake = req.get_int_opt("wake_time")?;
-        self.entry_mgr.dismiss_entry(&id, wake)?;
+        self.entry_mgr.dismiss_entry(&id, wake).await?;
         Ok(json!({"entry_id": id}))
     }
 
     async fn list_announcements(self: Rc<Self>, req: WebRequest) -> ApiResult {
         let _g = self.request_lock.lock().await;
         let incl = req.get_boolean_or("include_dismissed", true)?;
-        let entries = self.entry_mgr.list_entries(incl);
+        let entries = self.entry_mgr.list_entries(incl).await;
         let feeds: Vec<String> = self.subscriptions.borrow().keys().cloned().collect();
         Ok(json!({"entries": entries, "feeds": feeds}))
     }
@@ -545,7 +548,7 @@ impl Announcements {
                 changed |= f.update_entries(&self).await;
             }
         }
-        let entries = self.entry_mgr.list_entries(true);
+        let entries = self.entry_mgr.list_entries(true).await;
         if changed {
             delayed_event(0.05, "announcements:entries_updated", json!({"entries": entries.clone()}));
         }
@@ -567,11 +570,11 @@ impl Announcements {
             if !self.subscriptions.borrow().contains_key(&name) {
                 let feed = RssFeed::new(&name, self.dev_mode);
                 self.subscriptions.borrow_mut().insert(name.clone(), feed.clone());
-                feed.initialize();
+                feed.initialize().await;
                 changed = feed.update_entries(&self).await;
                 self.stored_feeds.borrow_mut().push(name.clone());
                 let sf: Vec<Value> = self.stored_feeds.borrow().iter().map(|s| json!(s)).collect();
-                let _ = db.insert_item_sync("moonraker", &json!("announcements.stored_feeds"), Value::Array(sf));
+                let _ = db.insert_item("moonraker", &json!("announcements.stored_feeds"), Value::Array(sf)).await;
                 result = "added";
             }
         } else if rt == RequestType::DELETE {
@@ -583,9 +586,9 @@ impl Announcements {
             }
             self.stored_feeds.borrow_mut().retain(|f| f != &name);
             let sf: Vec<Value> = self.stored_feeds.borrow().iter().map(|s| json!(s)).collect();
-            let _ = db.insert_item_sync("moonraker", &json!("announcements.stored_feeds"), Value::Array(sf));
+            let _ = db.insert_item("moonraker", &json!("announcements.stored_feeds"), Value::Array(sf)).await;
             if self.subscriptions.borrow_mut().shift_remove(&name).is_some() {
-                changed = self.entry_mgr.prune_by_feed(&name);
+                changed = self.entry_mgr.prune_by_feed(&name).await;
                 log::info!("Removed Announcement Feed: {}", name);
                 result = "removed";
             } else {
@@ -593,7 +596,7 @@ impl Announcements {
             }
         }
         if changed {
-            let entries = self.entry_mgr.list_entries(true);
+            let entries = self.entry_mgr.list_entries(true).await;
             delayed_event(0.05, "announcements:entries_updated", json!({"entries": entries}));
         }
         Ok(json!({"feed": name, "action": result}))
@@ -618,27 +621,27 @@ impl Announcements {
         self.entry_mgr.add_entry(entry.clone());
         let em = self.entry_mgr.clone();
         spawn(async move {
-            let entries = em.list_entries(true);
+            let entries = em.list_entries(true).await;
             server().send_event("announcements:entries_updated", vec![json!({"entries": entries})]);
         });
         entry
     }
 
     pub async fn remove_announcement(&self, entry_id: &str) -> Result<(), ServerError> {
-        let ret = self.entry_mgr.remove_entry(entry_id)?;
+        let ret = self.entry_mgr.remove_entry(entry_id).await?;
         if !ret.is_null() {
-            let entries = self.entry_mgr.list_entries(true);
+            let entries = self.entry_mgr.list_entries(true).await;
             server().send_event("announcements:entries_updated", vec![json!({"entries": entries})]);
         }
         Ok(())
     }
 
     pub async fn dismiss_announcement(&self, entry_id: &str, wake_time: Option<i64>) -> Result<(), ServerError> {
-        self.entry_mgr.dismiss_entry(entry_id, wake_time)
+        self.entry_mgr.dismiss_entry(entry_id, wake_time).await
     }
 
     pub async fn get_announcements(&self, include_dismissed: bool) -> Value {
-        Value::Array(self.entry_mgr.list_entries(include_dismissed))
+        Value::Array(self.entry_mgr.list_entries(include_dismissed).await)
     }
 
     pub fn register_feed(&self, name: &str) {

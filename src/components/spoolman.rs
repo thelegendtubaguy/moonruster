@@ -377,7 +377,7 @@ impl SpoolManager {
         }
         self.spool_history.update(json!(spool_id));
         self.spool_id.set(spool_id);
-        let _ = server().database().insert_item_sync(DB_NAMESPACE, &json!(ACTIVE_SPOOL_KEY), json!(spool_id));
+        let _ = server().database().insert_item(DB_NAMESPACE, &json!(ACTIVE_SPOOL_KEY), json!(spool_id));
         self.highest_epos.set(self.last_epos.get());
         server().send_event("spoolman:active_spool_set", vec![json!({"spool_id": spool_id})]);
         log::info!("Setting active spool to: {}", spool_id.map(|i| i.to_string()).unwrap_or("None".into()));
@@ -530,7 +530,7 @@ impl Component for SpoolManager {
     }
 
     async fn component_init(self: Rc<Self>) -> Result<(), ServerError> {
-        let sid = server().database().get_item_sync(DB_NAMESPACE, Some(&json!(ACTIVE_SPOOL_KEY)), Some(Value::Null))?;
+        let sid = server().database().get_item(DB_NAMESPACE, Some(&json!(ACTIVE_SPOOL_KEY)), Some(Value::Null)).await?;
         self.spool_id.set(sid.as_i64());
         let h = spawn(self.clone().connect_websocket());
         self.connection_task.set(h);

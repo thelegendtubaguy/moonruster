@@ -456,7 +456,7 @@ impl SqlTableDefinition for TotalsSqlDefinition {
         let job_totals = hist_ns.get("job_totals").and_then(|v| v.as_object()).cloned().unwrap_or_else(base_totals);
         let aux_totals = hist_ns.get("aux_totals").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         let list = create_totals_list(&job_totals, &aux_totals);
-        db.sql_executemany(&format!("INSERT OR IGNORE INTO {} VALUES(?, ?, ?, ?, ?)", TOTALS_TABLE), &list)?;
+        db.sql_executemany_sync(&format!("INSERT OR IGNORE INTO {} VALUES(?, ?, ?, ?, ?)", TOTALS_TABLE), &list)?;
         let _ = db.delete_item_sync("moonraker", &json!("history"));
         Ok(())
     }
@@ -510,7 +510,7 @@ impl SqlTableDefinition for HistorySqlDefinition {
             ]);
         }
         if !rows.is_empty() {
-            db.sql_executemany(&format!("INSERT INTO {} VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", HIST_TABLE), &rows)?;
+            db.sql_executemany_sync(&format!("INSERT INTO {} VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", HIST_TABLE), &rows)?;
         }
         db.wipe_local_namespace("history")?;
         Ok(())
@@ -610,7 +610,7 @@ impl Component for History {
             .filter(|f| f.has_totals())
             .map(|f| (f.provider.clone(), f.name.clone()))
             .collect();
-        for row in db.sql_query(&format!("SELECT * from {}", TOTALS_TABLE), &[])? {
+        for row in db.sql_query(&format!("SELECT * from {}", TOTALS_TABLE), vec![]).await? {
             let provider = row.get("provider").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let field = row.get("field").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let maximum = row.get("maximum").cloned().unwrap_or(Value::Null);
@@ -624,12 +624,13 @@ impl Component for History {
             }
         }
         let interrupted: Vec<i64> = db
-            .sql_query(&format!("SELECT job_id FROM {} WHERE status = 'in_progress'", HIST_TABLE), &[])?
+            .sql_query(&format!("SELECT job_id FROM {} WHERE status = 'in_progress'", HIST_TABLE), vec![])
+            .await?
             .iter()
             .filter_map(|r| r.get("job_id").and_then(|v| v.as_i64()))
             .collect();
         if !interrupted.is_empty() {
-            db.sql_execute(&format!("UPDATE {} SET status = 'interrupted' WHERE status = 'in_progress'", HIST_TABLE), &[])?;
+            db.sql_execute(&format!("UPDATE {} SET status = 'interrupted' WHERE status = 'in_progress'", HIST_TABLE), vec![]).await?;
             server().add_log_rollover_item(
                 "interrupted_history",
                 &format!(
@@ -739,22 +740,24 @@ impl History {
         let rt = req.get_request_type();
         if rt == RequestType::GET {
             let job_id = req.get_str("uid")?;
-            let rows = db.sql_query(&format!("SELECT * FROM {} WHERE job_id = ?", HIST_TABLE), &[rusqlite::types::Value::Integer(Self::parse_uid(&job_id)?)])?;
-            let job = rows.into_iter().next().ok_or_else(|| ServerError::new(format!("Invalid job uid: {}", job_id), 404))?;
-            return Ok(json!({"job": self.prep_requested_job(job, &job_id)}));
+            let job = self.get_job(Self::parse_uid(&job_id)?).await?.ok_or_else(|| ServerError::new(format!("Invalid job uid: {}", job_id), 404))?;
+            return Ok(json!({"job": Self::prep_requested_job(job, &job_id, &Self::fm().get_directory("gcodes"))}));
         }
         if rt == RequestType::DELETE {
             if req.get_boolean_or("all", false)? {
                 let rows = db.sql_query(
                     &format!("SELECT job_id FROM {} WHERE instance_id = ?", HIST_TABLE),
-                    &[rusqlite::types::Value::Text("default".into())],
-                )?;
+                    vec![rusqlite::types::Value::Text("default".into())],
+                )
+                .await?;
                 let deljobs: Vec<String> = rows.iter().filter_map(|r| r.get("job_id").and_then(|v| v.as_i64())).map(|i| format!("{:06X}", i)).collect();
-                db.sql_execute(&format!("DELETE FROM {} WHERE instance_id = ?", HIST_TABLE), &[rusqlite::types::Value::Text("default".into())])?;
+                db.sql_execute(&format!("DELETE FROM {} WHERE instance_id = ?", HIST_TABLE), vec![rusqlite::types::Value::Text("default".into())]).await?;
                 return Ok(json!({"deleted_jobs": deljobs}));
             }
             let job_id = req.get_str("uid")?;
-            let (n, _) = db.sql_execute(&format!("DELETE FROM {} WHERE job_id = ?", HIST_TABLE), &[rusqlite::types::Value::Integer(Self::parse_uid(&job_id)?)])?;
+            let (n, _) = db
+                .sql_execute(&format!("DELETE FROM {} WHERE job_id = ?", HIST_TABLE), vec![rusqlite::types::Value::Integer(Self::parse_uid(&job_id)?)])
+                .await?;
             if n < 1 {
                 return Err(ServerError::new(format!("Invalid job uid: {}", job_id), 404));
             }
@@ -790,14 +793,19 @@ impl History {
             values.push(SV::Integer(limit));
             values.push(SV::Integer(start));
         }
-        let rows = server().database().sql_query(&sql, &values)?;
-        let jobs: Vec<Value> = rows
-            .into_iter()
-            .map(|r| {
-                let id = r.get("job_id").and_then(|v| v.as_i64()).unwrap_or(0);
-                self.prep_requested_job(r, &format!("{:06X}", id))
+        let gcodes = Self::fm().get_directory("gcodes");
+        // whether each job's file is still there is looked up on that thread too
+        let jobs = server()
+            .database()
+            .run(move |p| {
+                let rows = p.query(&sql, &values)?;
+                let prep = |r: Map<String, Value>| {
+                    let id = r.get("job_id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    Self::prep_requested_job(r, &format!("{:06X}", id), &gcodes)
+                };
+                Ok(rows.into_iter().map(prep).collect::<Vec<Value>>())
             })
-            .collect();
+            .await?;
         Ok(json!({"count": jobs.len(), "jobs": jobs}))
     }
 
@@ -806,6 +814,7 @@ impl History {
     }
 
     async fn handle_job_total_reset(self: Rc<Self>, _req: WebRequest) -> ApiResult {
+        let _g = self.request_lock.lock().await;
         if self.current_job.borrow().is_some() {
             return Err(ServerError::bad("Job in progress, cannot reset totals"));
         }
@@ -814,8 +823,8 @@ impl History {
         self.update_aux_totals(true);
         let list = create_totals_list(&self.job_totals.borrow(), &self.aux_totals.borrow());
         let db = server().database();
-        db.sql_execute(&format!("DELETE FROM {} WHERE instance_id = ?", TOTALS_TABLE), &[rusqlite::types::Value::Text("default".into())])?;
-        db.sql_executemany(&format!("INSERT INTO {} VALUES(?, ?, ?, ?, ?)", TOTALS_TABLE), &list)?;
+        db.sql_execute(&format!("DELETE FROM {} WHERE instance_id = ?", TOTALS_TABLE), vec![rusqlite::types::Value::Text("default".into())]).await?;
+        db.sql_executemany(&format!("INSERT INTO {} VALUES(?, ?, ?, ?, ?)", TOTALS_TABLE), list).await?;
         Ok(json!({"last_totals": Value::Object(last_totals), "last_auxiliary_totals": last_aux}))
     }
 
@@ -849,7 +858,7 @@ impl History {
         }
         self.set_aux_data();
         let job = self.current_job.borrow().clone().unwrap();
-        let new_id = match self.save_job(&job, None) {
+        let new_id = match self.save_job(&job, None).await {
             Some(i) => i,
             None => {
                 log::info!("Error saving job, filename '{}'", job.filename());
@@ -870,7 +879,7 @@ impl History {
         }
     }
 
-    fn save_job(&self, job: &PrinterJob, job_id: Option<i64>) -> Option<i64> {
+    async fn save_job(&self, job: &PrinterJob, job_id: Option<i64>) -> Option<i64> {
         use crate::components::database::json_to_sql;
         use rusqlite::types::Value as SV;
         let values = vec![
@@ -887,7 +896,7 @@ impl History {
             json_to_sql(&job.get("auxiliary_data")),
             SV::Text("default".into()),
         ];
-        match server().database().sql_execute(&format!("REPLACE INTO {} VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", HIST_TABLE), &values) {
+        match server().database().sql_execute(&format!("REPLACE INTO {} VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", HIST_TABLE), values).await {
             Ok((_, rowid)) => Some(rowid),
             Err(e) => {
                 log::error!("History save error: {}", e);
@@ -925,9 +934,9 @@ impl History {
         self.set_aux_data();
         let jid = format!("{:06X}", id);
         let job = self.current_job.borrow().clone().unwrap();
-        self.save_job(&job, Some(id));
+        self.save_job(&job, Some(id)).await;
         self.update_metadata(&jid);
-        self.update_job_totals();
+        self.update_job_totals().await;
         log::debug!("History Job Finished - Id: {}, File: {}, Status: {}", jid, job.filename(), status);
         self.send_history_event("finished");
         self.reset_current_job();
@@ -975,7 +984,7 @@ impl History {
         }
     }
 
-    fn update_job_totals(&self) {
+    async fn update_job_totals(&self) {
         let job = match self.current_job.borrow().clone() {
             Some(j) => j,
             None => return,
@@ -999,7 +1008,7 @@ impl History {
         }
         self.update_aux_totals(false);
         let list = create_totals_list(&self.job_totals.borrow(), &self.aux_totals.borrow());
-        if let Err(e) = server().database().sql_executemany(&format!("REPLACE INTO {} VALUES(?, ?, ?, ?, ?)", TOTALS_TABLE), &list) {
+        if let Err(e) = server().database().sql_executemany(&format!("REPLACE INTO {} VALUES(?, ?, ?, ?, ?)", TOTALS_TABLE), list).await {
             log::error!("Error updating job totals: {}", e);
         }
     }
@@ -1016,14 +1025,14 @@ impl History {
             _ => return,
         };
         let fields = job.fields.borrow().clone();
-        let job = self.prep_requested_job(fields, &format!("{:06X}", id));
+        let job = Self::prep_requested_job(fields, &format!("{:06X}", id), &Self::fm().get_directory("gcodes"));
         server().send_event("history:history_changed", vec![json!({"action": action, "job": job})]);
     }
 
-    fn prep_requested_job(&self, mut job: Map<String, Value>, job_id: &str) -> Value {
+    fn prep_requested_job(mut job: Map<String, Value>, job_id: &str, gcodes: &str) -> Value {
         let mtime = job.get("metadata").and_then(|m| m.get("modified")).and_then(|v| v.as_f64());
         let fname = job.get("filename").map(crate::pyfmt::py_str).unwrap_or_default();
-        job.insert("exists".into(), json!(Self::fm().check_file_exists("gcodes", &fname, mtime)));
+        job.insert("exists".into(), json!(crate::components::file_manager::file_exists(gcodes, &fname, mtime)));
         job.insert("job_id".into(), json!(job_id));
         job.shift_remove("instance_id");
         Value::Object(job)
@@ -1034,16 +1043,18 @@ impl History {
     }
 
     /// History.get_job: the job's row as stored (None when there is none)
-    pub fn get_job(&self, job_id: i64) -> Result<Option<Map<String, Value>>, ServerError> {
+    pub async fn get_job(&self, job_id: i64) -> Result<Option<Map<String, Value>>, ServerError> {
         let rows = server()
             .database()
-            .sql_query(&format!("SELECT * FROM {} WHERE job_id = ?", HIST_TABLE), &[rusqlite::types::Value::Integer(job_id)])?;
+            .sql_query(&format!("SELECT * FROM {} WHERE job_id = ?", HIST_TABLE), vec![rusqlite::types::Value::Integer(job_id)])
+            .await?;
         Ok(rows.into_iter().next())
     }
 
     /// History.delete_job
-    pub fn delete_job(&self, job_id: i64) -> Result<(), ServerError> {
-        server().database().sql_execute(&format!("DELETE FROM {} WHERE job_id = ?", HIST_TABLE), &[rusqlite::types::Value::Integer(job_id)])?;
+    #[cfg(feature = "plugins")]
+    pub async fn delete_job(&self, job_id: i64) -> Result<(), ServerError> {
+        server().database().sql_execute(&format!("DELETE FROM {} WHERE job_id = ?", HIST_TABLE), vec![rusqlite::types::Value::Integer(job_id)]).await?;
         Ok(())
     }
 

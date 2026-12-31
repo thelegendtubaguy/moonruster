@@ -701,7 +701,7 @@ impl UpdateManager {
             {
                 let _g = u.cmd_request_lock.lock().await;
                 u.cmd_helper.updaters.borrow_mut().insert("klipper".into(), new_updater.clone());
-                let _ = u.cmd_helper.umdb.pop("klipper", Some(Value::Null));
+                let _ = u.cmd_helper.umdb.pop("klipper");
                 new_updater.initialize().await;
                 let _ = new_updater.refresh().await;
             }
@@ -962,10 +962,10 @@ impl Component for UpdateManager {
     async fn component_init(self: Rc<Self>) -> Result<(), ServerError> {
         self.instance_tracker.set_instance_id().await;
         let umdb = self.cmd_helper.umdb();
-        for key in umdb.keys() {
+        for key in umdb.keys().await.unwrap_or_default() {
             if self.get_updater(&key).is_none() {
                 log::info!("Removing stale update_manager data: {}", key);
-                let _ = umdb.pop(&key, Some(Value::Null));
+                let _ = umdb.pop(&key);
             }
         }
         for (_, updater) in self.updaters() {

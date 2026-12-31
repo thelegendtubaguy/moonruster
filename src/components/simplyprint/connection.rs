@@ -308,7 +308,7 @@ impl SimplyPrint {
     pub(super) fn save_item(&self, name: &str, data: Value) {
         if data.is_null() {
             self.sp_info.borrow_mut().shift_remove(name);
-            let _ = self.spdb.pop(name, Some(Value::Null));
+            let _ = self.spdb.pop(name);
         } else {
             self.sp_info.borrow_mut().insert(name.into(), data.clone());
             let _ = self.spdb.insert(name, data);

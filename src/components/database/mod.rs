@@ -24,10 +24,13 @@ mod api;
 mod encoding;
 mod endpoints;
 mod namespace;
+mod provider;
 mod records;
 
 pub use encoding::*;
 pub use namespace::*;
+pub use provider::{DbResult, SqlProvider};
+use provider::DbThread;
 
 // ***** Table definitions *****
 
@@ -43,17 +46,14 @@ pub use crate::pycompat::inspect::cleandoc;
 // ***** Database *****
 
 pub struct MoonrakerDatabase {
-    conn: RefCell<Connection>,
+    db: DbThread,
     sql_db: PathBuf,
-    namespaces: RefCell<BTreeSet<String>>,
-    tables: RefCell<BTreeSet<String>>,
     registered_namespaces: RefCell<BTreeSet<String>>,
     registered_tables: RefCell<BTreeSet<String>>,
     protected_namespaces: RefCell<BTreeSet<String>>,
     forbidden_namespaces: RefCell<BTreeSet<String>>,
     debug_counter: RefCell<Map<String, Value>>,
     unsafe_shutdowns: i64,
-    restored: Cell<bool>,
     initialized: Cell<bool>,
     backup_lock: tokio::sync::Mutex<()>,
 }
@@ -65,13 +65,17 @@ impl Component for MoonrakerDatabase {
     }
     async fn component_init(self: Rc<Self>) -> Result<(), ServerError> {
         self.initialized.set(true);
-        self.insert_item_sync("database", &json!("unsafe_shutdowns"), json!(self.unsafe_shutdowns + 1))?;
-        Ok(())
+        self.db.start().map_err(|e| ServerError::exc(format!("Unable to start the database thread: {}", e)))?;
+        self.insert_item("database", &json!("unsafe_shutdowns"), json!(self.unsafe_shutdowns + 1)).await
     }
     async fn close(self: Rc<Self>) {
-        if !self.restored.get() {
-            let _ = self.insert_item_sync("database", &json!("unsafe_shutdowns"), json!(self.unsafe_shutdowns));
-        }
+        let count = json!(self.unsafe_shutdowns);
+        let _ = self
+            .run(move |p| match p.restored {
+                true => Ok(()),
+                false => p.insert_item("database", &json!("unsafe_shutdowns"), count),
+            })
+            .await;
     }
 }
 
@@ -99,17 +103,20 @@ impl MoonrakerDatabase {
         let conn = Connection::open(&sql_db).map_err(|e| ConfigHelper::error(format!("Unable to open database: {}", e)))?;
         let _ = conn.busy_timeout(std::time::Duration::from_secs(1));
         let db = Rc::new(MoonrakerDatabase {
-            conn: RefCell::new(conn),
+            db: DbThread::new(SqlProvider {
+                conn,
+                namespaces: BTreeSet::new(),
+                tables: BTreeSet::new(),
+                restored: false,
+                path: sql_db.clone(),
+            }),
             sql_db,
-            namespaces: RefCell::new(BTreeSet::new()),
-            tables: RefCell::new(BTreeSet::new()),
             registered_namespaces: RefCell::new(["moonraker", "database"].iter().map(|s| s.to_string()).collect()),
             registered_tables: RefCell::new([NAMESPACE_TABLE, REGISTRATION_TABLE].iter().map(|s| s.to_string()).collect()),
             protected_namespaces: RefCell::new(BTreeSet::new()),
             forbidden_namespaces: RefCell::new(BTreeSet::new()),
             debug_counter: RefCell::new(Map::new()),
             unsafe_shutdowns: 0,
-            restored: Cell::new(false),
             initialized: Cell::new(false),
             backup_lock: tokio::sync::Mutex::new(()),
         });
@@ -211,13 +218,15 @@ impl MoonrakerDatabase {
             &format!("Loading Sqlite database provider. Sqlite Version: {}", rusqlite::version()),
             true,
         );
-        let tables: BTreeSet<String> = {
-            let conn = self.conn.borrow();
-            let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
+        let names = |p: &SqlProvider, sql: &str| -> Result<BTreeSet<String>, ServerError> {
+            let mut stmt = p.conn.prepare(sql)?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            rows.filter_map(|r| r.ok()).collect()
+            Ok(rows.filter_map(|r| r.ok()).collect())
         };
-        *self.tables.borrow_mut() = tables.clone();
+        let tables = self.db.call(|p| -> Result<_, ServerError> {
+            p.tables = names(p, "SELECT name FROM sqlite_master WHERE type='table'")?;
+            Ok(p.tables.clone())
+        })?;
         log::debug!("Detected SQL Tables: {:?}", tables);
         if !tables.contains(NAMESPACE_TABLE) {
             self.create_default_tables()?;
@@ -231,20 +240,16 @@ impl MoonrakerDatabase {
         } else if !tables.contains(REGISTRATION_TABLE) {
             self.create_registration_table()?;
         }
-        let namespaces: BTreeSet<String> = {
-            let conn = self.conn.borrow();
-            let mut stmt = conn.prepare(&format!("SELECT DISTINCT namespace FROM {}", NAMESPACE_TABLE))?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            rows.filter_map(|r| r.ok()).collect()
-        };
-        log::debug!("Detected namespaces: {:?}", namespaces);
-        *self.namespaces.borrow_mut() = namespaces;
-        Ok(())
+        self.db.call(|p| {
+            p.namespaces = names(p, &format!("SELECT DISTINCT namespace FROM {}", NAMESPACE_TABLE))?;
+            log::debug!("Detected namespaces: {:?}", p.namespaces);
+            Ok(())
+        })
     }
 
     fn create_default_tables(&self) -> Result<(), ServerError> {
         self.create_registration_table()?;
-        if self.tables.borrow().contains(NAMESPACE_TABLE) {
+        if self.has_table(NAMESPACE_TABLE) {
             return Ok(());
         }
         let proto = format!(
@@ -258,7 +263,7 @@ impl MoonrakerDatabase {
     }
 
     fn create_registration_table(&self) -> Result<(), ServerError> {
-        if self.tables.borrow().contains(REGISTRATION_TABLE) {
+        if self.has_table(REGISTRATION_TABLE) {
             return Ok(());
         }
         let proto = format!(
@@ -266,7 +271,7 @@ impl MoonrakerDatabase {
             REGISTRATION_TABLE
         );
         self.with_commit(|c| c.execute(&format!("CREATE TABLE {}", proto), []))?;
-        self.tables.borrow_mut().insert(REGISTRATION_TABLE.into());
+        self.db.call(|p| p.tables.insert(REGISTRATION_TABLE.into()));
         Ok(())
     }
 
@@ -280,43 +285,33 @@ impl MoonrakerDatabase {
                 params![name, prototype, version],
             )
         })?;
-        self.tables.borrow_mut().insert(name.to_string());
+        self.db.call(|p| p.tables.insert(name.to_string()));
         Ok(())
     }
 
     fn lookup_registered_table(&self, name: &str) -> (String, i64) {
-        let conn = self.conn.borrow();
-        conn.query_row(
-            &format!("SELECT prototype, version FROM {} WHERE name = ?", REGISTRATION_TABLE),
-            params![name],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
-        )
+        self.db.call(|p| {
+            p.conn.query_row(
+                &format!("SELECT prototype, version FROM {} WHERE name = ?", REGISTRATION_TABLE),
+                params![name],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
+            )
+        })
         .unwrap_or((String::new(), 0))
     }
 
     /// The connection, for Python components' SQL (plugins/sql.py)
+    #[cfg(feature = "plugins")]
     pub fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
-        f(&self.conn.borrow())
+        self.db.call(|p| f(&p.conn))
     }
 
-    /// Python's `with conn:` around statements, as Moonraker's provider
-    /// writes: one transaction, committed at the end, rolled back on an
-    /// error. A transaction a Python component left open is part of it
     fn with_commit<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
-        let conn = self.conn.borrow();
-        if conn.is_autocommit() {
-            conn.execute_batch("BEGIN")?;
-        }
-        match f(&conn) {
-            Ok(v) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(v)
-            }
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(e)
-            }
-        }
+        self.db.call(|p| p.with_commit(f))
+    }
+
+    fn has_table(&self, name: &str) -> bool {
+        self.db.call(|p| p.tables.contains(name))
     }
 
     pub fn get_database_path(&self) -> String {

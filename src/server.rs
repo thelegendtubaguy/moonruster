@@ -880,6 +880,8 @@ impl Server {
             }
             comp.close_comp().await;
         }
+        // what they saved while closing
+        self.database().flush().await;
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         *self.exit_reason.borrow_mut() = exit_reason.to_string();
         self.exited.set(true);

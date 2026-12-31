@@ -1,8 +1,8 @@
-// Record level operations
+// Record level operations (SqliteProvider)
 
 use super::*;
 
-impl MoonrakerDatabase {
+impl SqlProvider {
     pub(super) fn insert_record(&self, namespace: &str, key: &str, val: &Value) -> bool {
         if val.is_null() {
             return false;
@@ -24,16 +24,14 @@ impl MoonrakerDatabase {
             )
         });
         if res.is_err() {
-            if server().is_verbose_enabled() {
-                log::error!("Error inserting record for key");
-            }
+            log::debug!("Error inserting record for key '{}'", key);
             return false;
         }
         true
     }
 
     pub(super) fn get_record(&self, namespace: &str, key: &str) -> Result<Option<Value>, ServerError> {
-        let conn = self.conn.borrow();
+        let conn = &self.conn;
         let mut stmt = conn.prepare_cached(&format!("SELECT value FROM {} WHERE namespace = ? and key = ?", NAMESPACE_TABLE))?;
         let mut rows = stmt.query(params![namespace, key])?;
         match rows.next()? {
@@ -48,13 +46,13 @@ impl MoonrakerDatabase {
     }
 
     pub fn get_namespace(&self, namespace: &str, must_exist: bool) -> Result<Map<String, Value>, ServerError> {
-        if !self.namespaces.borrow().contains(namespace) {
+        if !self.namespaces.contains(namespace) {
             if !must_exist {
                 return Ok(Map::new());
             }
             return Err(ServerError::new(format!("Namespace {} not found", namespace), 404));
         }
-        let conn = self.conn.borrow();
+        let conn = &self.conn;
         let mut stmt = conn.prepare(&format!("SELECT key, value FROM {} WHERE namespace = ?", NAMESPACE_TABLE))?;
         let mut rows = stmt.query(params![namespace])?;
         let mut out = Map::new();
@@ -71,23 +69,24 @@ impl MoonrakerDatabase {
         Ok(())
     }
 
-    pub fn drop_empty_namespace(&self, namespace: &str) -> Result<(), ServerError> {
-        if self.namespaces.borrow().contains(namespace) && self.get_namespace_length(namespace)? == 0 {
-            self.namespaces.borrow_mut().remove(namespace);
+    pub fn drop_empty_namespace(&mut self, namespace: &str) -> Result<(), ServerError> {
+        if self.namespaces.contains(namespace) && self.get_namespace_length(namespace)? == 0 {
+            self.namespaces.remove(namespace);
         }
         Ok(())
     }
 
     pub fn get_namespace_length(&self, namespace: &str) -> Result<i64, ServerError> {
-        Ok(self.conn.borrow().query_row(
+        Ok(self.conn.query_row(
             &format!("SELECT COUNT(namespace) FROM {} WHERE namespace = ?", NAMESPACE_TABLE),
             params![namespace],
             |r| r.get(0),
         )?)
     }
 
+    #[cfg(any(feature = "plugins", feature = "update-manager"))]
     pub fn get_namespace_keys(&self, namespace: &str) -> Result<Vec<String>, ServerError> {
-        let conn = self.conn.borrow();
+        let conn = &self.conn;
         let mut stmt = conn.prepare(&format!("SELECT key FROM {} WHERE namespace = ?", NAMESPACE_TABLE))?;
         let rows = stmt.query_map(params![namespace], |r| r.get::<_, String>(0))?;
         Ok(rows.filter_map(|r| r.ok()).collect())
@@ -98,7 +97,7 @@ impl MoonrakerDatabase {
     }
 
     pub fn get_namespace_items(&self, namespace: &str) -> Result<Vec<(String, Value)>, ServerError> {
-        let conn = self.conn.borrow();
+        let conn = &self.conn;
         let mut stmt = conn.prepare(&format!("SELECT key, value FROM {} WHERE namespace = ?", NAMESPACE_TABLE))?;
         let mut rows = stmt.query(params![namespace])?;
         let mut out = Vec::new();
@@ -108,7 +107,7 @@ impl MoonrakerDatabase {
         Ok(out)
     }
 
-    pub fn insert_item_sync(&self, namespace: &str, key: &Value, value: Value) -> Result<(), ServerError> {
+    pub fn insert_item(&mut self, namespace: &str, key: &Value, value: Value) -> Result<(), ServerError> {
         let key_list = parse_namespace_key(key)?;
         let record = if key_list.len() > 1 {
             let mut record = self.get_record(namespace, &key_list[0])?.unwrap_or(json!({}));
@@ -149,12 +148,12 @@ impl MoonrakerDatabase {
         if !self.insert_record(namespace, &key_list[0], &record) {
             log::info!("Error inserting key '{}' in namespace '{}'", crate::pyfmt::py_str(key), namespace);
         } else {
-            self.namespaces.borrow_mut().insert(namespace.to_string());
+            self.namespaces.insert(namespace.to_string());
         }
         Ok(())
     }
 
-    pub fn delete_item_sync(&self, namespace: &str, key: &Value) -> Result<Value, ServerError> {
+    pub fn delete_item(&mut self, namespace: &str, key: &Value) -> Result<Value, ServerError> {
         let key_list = parse_namespace_key(key)?;
         let mut record = self.get_record_or_404(namespace, &key_list[0])?;
         let mut val = record.clone();
@@ -187,7 +186,7 @@ impl MoonrakerDatabase {
     }
 
     /// get_item with optional default (None = MISSING)
-    pub fn get_item_sync(&self, namespace: &str, key: Option<&Value>, default: Option<Value>) -> Result<Value, ServerError> {
+    pub fn get_item(&self, namespace: &str, key: Option<&Value>, default: Option<Value>) -> Result<Value, ServerError> {
         let res: Result<Value, ServerError> = (|| {
             let key = match key {
                 None => return Ok(Value::Object(self.get_namespace(namespace, true)?)),
@@ -213,7 +212,8 @@ impl MoonrakerDatabase {
 
     /// SqliteProvider.update_item: dict values merge into a dict record or
     /// item, anything else replaces it
-    pub fn update_item_sync(&self, namespace: &str, key: &Value, value: Value) -> Result<(), ServerError> {
+    #[cfg(feature = "plugins")]
+    pub fn update_item(&mut self, namespace: &str, key: &Value, value: Value) -> Result<(), ServerError> {
         let key_list = parse_namespace_key(key)?;
         let mut record = self.get_record_or_404(namespace, &key_list[0])?;
         let merge = |slot: &mut Value, value: Value| match (slot.as_object_mut(), value) {
@@ -250,7 +250,8 @@ impl MoonrakerDatabase {
     }
 
     /// SqliteProvider.insert_batch: every record in one transaction
-    pub fn insert_batch_sync(&self, namespace: &str, records: &Map<String, Value>) -> Result<(), ServerError> {
+    #[cfg(feature = "plugins")]
+    pub fn insert_batch(&mut self, namespace: &str, records: &Map<String, Value>) -> Result<(), ServerError> {
         let encoded = records.iter().map(|(k, v)| Ok((k, encode_record(v)?))).collect::<Result<Vec<_>, ServerError>>()?;
         self.with_commit(|tx| {
         for (k, enc) in encoded {
@@ -261,13 +262,14 @@ impl MoonrakerDatabase {
         }
             Ok(())
         })?;
-        self.namespaces.borrow_mut().insert(namespace.to_string());
+        self.namespaces.insert(namespace.to_string());
         Ok(())
     }
 
     /// SqliteProvider.sync_namespace: replaces the namespace's records. As
     /// there, the values go in through sqlite3's adapters, not encode_record
-    pub fn sync_namespace_sync(&self, namespace: &str, values: &Map<String, Value>) -> Result<(), ServerError> {
+    #[cfg(feature = "plugins")]
+    pub fn sync_namespace(&self, namespace: &str, values: &Map<String, Value>) -> Result<(), ServerError> {
         self.with_commit(|tx| {
         tx.execute(&format!("DELETE FROM {} WHERE namespace = ?", NAMESPACE_TABLE), params![namespace])?;
         for (k, v) in values {
@@ -278,13 +280,7 @@ impl MoonrakerDatabase {
         Ok(())
     }
 
-    /// SqliteProvider.is_alive(): its thread starts in component_init, before
-    /// that calls run in place
-    pub fn is_alive(&self) -> bool {
-        self.initialized.get()
-    }
-
-    pub fn move_batch_sync(&self, namespace: &str, source: &[String], dest: &[String]) -> Result<(), ServerError> {
+    pub fn move_batch(&self, namespace: &str, source: &[String], dest: &[String]) -> Result<(), ServerError> {
         self.with_commit(|tx| {
         for (s, d) in source.iter().zip(dest.iter()) {
             tx.execute(
@@ -297,8 +293,8 @@ impl MoonrakerDatabase {
         Ok(())
     }
 
-    pub fn delete_batch_sync(&self, namespace: &str, keys: &[String]) -> Result<Map<String, Value>, ServerError> {
-        let vals = self.get_batch_sync(namespace, keys)?;
+    pub fn delete_batch(&self, namespace: &str, keys: &[String]) -> Result<Map<String, Value>, ServerError> {
+        let vals = self.get_batch(namespace, keys)?;
         self.with_commit(|tx| {
         for k in keys {
             tx.execute(&format!("DELETE FROM {} WHERE namespace = ? and key = ?", NAMESPACE_TABLE), params![namespace, k])?;
@@ -308,14 +304,14 @@ impl MoonrakerDatabase {
         Ok(vals)
     }
 
-    pub fn get_batch_sync(&self, namespace: &str, keys: &[String]) -> Result<Map<String, Value>, ServerError> {
+    pub fn get_batch(&self, namespace: &str, keys: &[String]) -> Result<Map<String, Value>, ServerError> {
         let mut out = Map::new();
         if keys.is_empty() {
             return Ok(out);
         }
         let placeholders = vec!["?"; keys.len()].join(",");
         let sql = format!("SELECT key, value FROM {} WHERE namespace = ? and key IN ({})", NAMESPACE_TABLE, placeholders);
-        let conn = self.conn.borrow();
+        let conn = &self.conn;
         let mut stmt = conn.prepare(&sql)?;
         let mut p: Vec<&dyn rusqlite::ToSql> = vec![&namespace];
         for k in keys {
