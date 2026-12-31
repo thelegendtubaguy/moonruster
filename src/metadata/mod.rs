@@ -8,7 +8,7 @@ use base64::Engine;
 use fancy_regex::Regex as FRegex;
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const READ_SIZE: usize = 1024 * 1024;
@@ -1090,40 +1090,31 @@ fn process_objects(file_path: &Path, slicer: &mut Slicer) -> bool {
     if !slicer.has_objects() {
         return false;
     }
-    let proc = if slicer.has_m486_objects {
-        "preprocess_m486"
+    type Input = std::io::BufReader<std::fs::File>;
+    let process: cancellation::Processor<Input> = if slicer.has_m486_objects {
+        cancellation::preprocess_m486
     } else if slicer.kind.is_prusa() {
-        "preprocess_slicer"
+        cancellation::preprocess_slicer
     } else if slicer.kind == Kind::Cura {
-        "preprocess_cura"
+        cancellation::preprocess_cura
     } else if slicer.kind == Kind::IdeaMaker {
-        "preprocess_ideamaker"
+        cancellation::preprocess_ideamaker
     } else {
         logi(&format!("Object Processing Failed, slicer {}not supported", slicer.slicer_name));
         return false;
     };
     let fname = file_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     logi(&format!("Performing Object Processing on file: {}, sliced by {}", fname, slicer.slicer_name));
-    let result = cancellation::read_text(file_path).and_then(|text| {
-        let lines = cancellation::split_lines(&text);
-        match proc {
-            "preprocess_m486" => cancellation::preprocess_m486(&lines),
-            "preprocess_slicer" => cancellation::preprocess_slicer(&lines),
-            "preprocess_cura" => cancellation::preprocess_cura(&lines),
-            _ => cancellation::preprocess_ideamaker(&lines),
-        }
-    });
-    let out = match result {
-        Ok(o) => o,
-        Err(e) => {
-            logi(&format!("Object processing failed: {}", e));
-            return false;
-        }
-    };
     // written to a temporary directory, then moved over the original
     let tmp_dir = std::env::temp_dir().join(format!("ppc-{}", uuid::Uuid::new_v4().simple()));
     let tmp_file = tmp_dir.join(&fname);
-    let res = std::fs::create_dir(&tmp_dir).and_then(|_| std::fs::write(&tmp_file, out.as_bytes()));
+    let open = || std::fs::File::open(file_path).map(|f| cancellation::Lines::new(Input::new(f))).map_err(|e| e.to_string());
+    let res = (|| {
+        std::fs::create_dir(&tmp_dir).map_err(|e| e.to_string())?;
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp_file).map_err(|e| e.to_string())?);
+        process(open()?, open()?, &mut out)?;
+        out.flush().map_err(|e| e.to_string())
+    })();
     if let Err(e) = res {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         logi(&format!("Object processing failed: {}", e));
@@ -1319,6 +1310,13 @@ fn extract_ufp(ufp_path: &Path, dest_path: &Path) -> Result<(), String> {
 
 /// Entry point for the metadata subprocess.  Returns the exit code.
 pub fn main(args: &[String]) -> i32 {
+    // reading a large file takes seconds, while a print may be running. The
+    // server's own priority can be above Klipper's
+    // SAFETY: getpriority and setpriority take no pointers. 0 is this process
+    unsafe {
+        let nice = libc::getpriority(libc::PRIO_PROCESS, 0);
+        libc::setpriority(libc::PRIO_PROCESS, 0, nice.max(5));
+    }
     let cfg_path = match args.iter().position(|a| a == "-c" || a == "--config").and_then(|i| args.get(i + 1)) {
         Some(p) => p.clone(),
         None => {
