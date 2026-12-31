@@ -810,9 +810,10 @@ impl JsonRpc {
             }
             obj => {
                 self.log_request(&obj, ttype);
+                let method = obj.get("method").and_then(|m| m.as_str()).unwrap_or("").to_string();
                 let resp = self.process_object(obj, transport).await?;
                 self.log_response(&resp, ttype);
-                Some(resp.to_string())
+                Some(encode(&method.replace('.', "/"), resp).await)
             }
         }
     }
@@ -959,6 +960,29 @@ impl JsonRpc {
     }
 }
 
+/// An answer as JSON text. A listing, a page of history or a database item can
+/// take a while to encode and to free, so a long one is encoded on another
+/// thread. Other answers may have to come before an update that follows them
+pub async fn encode(endpoint: &str, answer: Value) -> String {
+    let endpoint = endpoint.trim_start_matches('/');
+    let can_wait = ["server/files/", "server/history/", "server/database/"].iter().any(|p| endpoint.starts_with(p));
+    if !can_wait || !has_values(&answer, &mut 2000) {
+        return answer.to_string();
+    }
+    tokio::task::spawn_blocking(move || answer.to_string()).await.unwrap_or_default()
+}
+
+/// Whether v holds at least as many values as are left to count
+fn has_values(v: &Value, left: &mut usize) -> bool {
+    *left = left.saturating_sub(1);
+    *left == 0
+        || match v {
+            Value::Array(a) => a.iter().any(|v| has_values(v, left)),
+            Value::Object(o) => o.values().any(|v| has_values(v, left)),
+            _ => false,
+        }
+}
+
 /// Helper to build an ApiCallback from an async closure
 pub fn callback<F, Fut>(f: F) -> ApiCallback
 where
@@ -974,5 +998,23 @@ mod tests {
     #[test]
     fn server_error_size() {
         assert!(std::mem::size_of::<super::ServerError>() <= 48, "{}", std::mem::size_of::<super::ServerError>());
+    }
+
+    // a long listing leaves the server's thread. A subscription's answer
+    // doesn't, however long, because its updates follow
+    #[test]
+    fn long_listings_are_encoded_elsewhere() {
+        let long = serde_json::json!(vec![1; 5000]);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            for (endpoint, elsewhere) in [("/server/files/list", true), ("printer/objects/subscribe", false)] {
+                let mut answer = std::pin::pin!(super::encode(endpoint, long.clone()));
+                let first = futures::poll!(answer.as_mut());
+                assert_eq!(first.is_pending(), elsewhere, "{endpoint}");
+                if elsewhere {
+                    assert_eq!(answer.await, long.to_string());
+                }
+            }
+        });
     }
 }

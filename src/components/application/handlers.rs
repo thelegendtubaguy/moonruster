@@ -310,7 +310,7 @@ impl MoonrakerApp {
             }
             Value::Object(_) => {
                 resp.set_header("Content-Type", "application/json; charset=UTF-8");
-                resp.set_body(result.to_string());
+                resp.set_body(encode(&api_def.http_path, result).await);
             }
             Value::String(s) => {
                 if let Some(ct) = content_type {
