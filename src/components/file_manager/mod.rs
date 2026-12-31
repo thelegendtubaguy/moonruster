@@ -695,7 +695,8 @@ impl FileManager {
     }
 
     pub fn gen_temp_upload_path(&self) -> String {
-        std::env::temp_dir().join(format!("moonraker.upload-{}.mru", utils::monotonic() as i64)).to_string_lossy().to_string()
+        // a name of its own: two uploads can start within a second
+        std::env::temp_dir().join(format!("moonraker.upload-{}.mru", uuid::Uuid::new_v4().simple())).to_string_lossy().to_string()
     }
 
     pub async fn finalize_upload(self: &Rc<Self>, form_args: Map<String, Value>, user: Option<UserInfo>) -> ApiResult {
@@ -773,6 +774,10 @@ impl FileManager {
         }
         let finfo = self.process_uploaded_file(info).await?;
         self.gcode_metadata.parse_metadata(&info.filename, finfo).wait().await;
+        // the archive is removed once the G-code in it is in place
+        if info.unzip_ufp && Path::new(&info.tmp_file_path).exists() {
+            return Err(ServerError::new("Unable to save file", 500));
+        }
         let mut started = false;
         let mut queued = false;
         if info.start_print {
@@ -821,7 +826,8 @@ impl FileManager {
                 if info.is_link {
                     dest = std::fs::canonicalize(&dest).map(|p| p.to_string_lossy().to_string()).unwrap_or(dest);
                 }
-                shutil_move(&info.tmp_file_path, &dest)?;
+                let tmp = info.tmp_file_path.clone();
+                tokio::task::spawn_blocking(move || shutil_move(&tmp, &dest)).await.map_err(|e| e.to_string())??;
                 self.get_path_info(&info.dest_path, &info.root, true).map_err(|e| e.message)
             }
         }
@@ -985,7 +991,7 @@ fn is_close(a: f64, b: f64) -> bool {
 }
 
 // Python's str(OSError) and shutil, as Moonraker's file manager uses them
-pub use crate::pycompat::shutil::{py_os_error, shutil_copy2, shutil_copytree, shutil_move};
+pub use crate::pycompat::shutil::{PARTIAL_PREFIX, py_os_error, shutil_copy2, shutil_copytree, shutil_move};
 
 fn disk_usage(path: &str) -> Value {
     let c = match std::ffi::CString::new(path) {

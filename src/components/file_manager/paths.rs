@@ -154,6 +154,9 @@ impl PathRules {
         let mut out = Vec::new();
         for e in std::fs::read_dir(dir)?.flatten() {
             let Ok(kind) = e.file_type() else { continue };
+            if e.file_name().as_encoded_bytes().starts_with(PARTIAL_PREFIX.as_bytes()) {
+                continue;
+            }
             // a link is followed, and checked where it leads
             let (meta, info) = if kind.is_symlink() {
                 let path = e.path();

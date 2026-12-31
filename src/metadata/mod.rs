@@ -1287,12 +1287,6 @@ fn extract_ufp(ufp_path: &Path, dest_path: &Path) -> Result<(), String> {
     let mut zf = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
     // zipfile.getinfo() matches the stored name exactly
     let find = |zf: &zip::ZipArchive<std::fs::File>, name: &str| zf.index_for_name(name);
-    let mut model = Vec::new();
-    {
-        let idx = find(&zf, UFP_MODEL_PATH).ok_or_else(|| format!("There is no item named '{}' in the archive", UFP_MODEL_PATH))?;
-        let mut entry = zf.by_index(idx).map_err(|e| e.to_string())?;
-        entry.read_to_end(&mut model).map_err(|e| e.to_string())?;
-    }
     let mut thumb = None;
     if let Some(idx) = find(&zf, UFP_THUMB_PATH) {
         if let Ok(mut entry) = zf.by_index(idx) {
@@ -1306,7 +1300,11 @@ fn extract_ufp(ufp_path: &Path, dest_path: &Path) -> Result<(), String> {
     if dest.is_symlink() {
         dest = std::fs::canonicalize(&dest).unwrap_or(dest);
     }
-    std::fs::write(&dest, &model).map_err(|e| e.to_string())?;
+    {
+        let idx = find(&zf, UFP_MODEL_PATH).ok_or_else(|| format!("There is no item named '{}' in the archive", UFP_MODEL_PATH))?;
+        let mut entry = zf.by_index(idx).map_err(|e| e.to_string())?;
+        crate::pycompat::shutil::write_beside(&dest, |f| std::io::copy(&mut entry, f).map(|_| ()))?;
+    }
     if let Some(t) = thumb {
         if !thumb_dir.exists() {
             let _ = std::fs::create_dir(&thumb_dir);

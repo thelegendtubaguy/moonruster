@@ -121,6 +121,10 @@ impl Observer {
     }
 
     pub(super) fn process_file_event(&self, mask: u32, cookie: u32, name: &str, node: &Rc<Node>) {
+        // its new name is announced, once it is whole
+        if name.starts_with(super::super::PARTIAL_PREFIX) {
+            return;
+        }
         let fm = self.fm();
         let st = self.inotify.as_ref().unwrap();
         let ext = utils::splitext_ext(name).to_lowercase();
