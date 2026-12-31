@@ -177,6 +177,18 @@ impl ShellCommand {
                 }
             }
         }
+        // a service's limit on the server's memory isn't for what it runs, such as ffmpeg
+        // SAFETY: getrlimit and setrlimit are async-signal-safe and get a limit that outlives them
+        unsafe {
+            cmd.pre_exec(|| {
+                let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                if libc::getrlimit(libc::RLIMIT_DATA, &mut limit) == 0 {
+                    limit.rlim_cur = limit.rlim_max;
+                    libc::setrlimit(libc::RLIMIT_DATA, &limit);
+                }
+                Ok(())
+            });
+        }
         if let Some(env) = &self.env {
             cmd.env_clear();
             cmd.envs(env);

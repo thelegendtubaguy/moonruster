@@ -22,6 +22,12 @@ fn apprise_cmd() -> Vec<String> {
     vec!["python3".into(), "-m".into(), "apprise".into()]
 }
 
+/// Notifiers can deliver nothing without it
+pub fn has_apprise() -> bool {
+    let cmd = apprise_cmd();
+    std::process::Command::new(&cmd[0]).args(&cmd[1..]).arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
 fn apprise_version() -> String {
     let cmd = apprise_cmd();
     std::process::Command::new(&cmd[0])

@@ -18,6 +18,7 @@ use pycompat::{configparser, pyfmt, pymimetypes};
 mod server;
 mod sysfs_devs;
 mod utils;
+mod watchdog;
 
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
@@ -150,6 +151,9 @@ fn main() {
     if argv.get(1).map(|a| a == "--metadata").unwrap_or(false) {
         std::process::exit(metadata::main(&argv[2..]));
     }
+    if argv.get(1).map(|a| a == "--unsupported").unwrap_or(false) {
+        std::process::exit(print_unsupported(argv.get(2).map(String::as_str).unwrap_or("")));
+    }
     let args = parse_args(&argv);
     let mut startup_warnings: Vec<Value> = Vec::new();
     let dp = args.datapath.clone().unwrap_or_else(|| "~/printer_data".into());
@@ -237,9 +241,31 @@ fn main() {
     }
 }
 
+/// `--unsupported <configfile>`: the sections of a configuration this program
+/// would leave out, one to a line. Moonraker may have a component for them.
+/// Notifiers are among them where there is no apprise to deliver them
+fn print_unsupported(config_file: &str) -> i32 {
+    match confighelper::get_configuration(config_file, None, false) {
+        Ok(config) => {
+            let supported = |s: &str| match s.split_whitespace().next().unwrap_or("") {
+                "server" => true,
+                "notifier" => components::notifier::has_apprise(),
+                name => components::COMPONENT_NAMES.contains(&name),
+            };
+            config.sections().iter().filter(|s| !supported(s)).for_each(|s| println!("{s}"));
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 /// Returns Some(exit code) to exit or None to restart
 async fn launch_server(app_args: Map<String, Value>) -> Option<i32> {
     let srv = server::Server::new(app_args);
+    watchdog::start(&srv);
     if let Err(e) = srv.init().and_then(|_| srv.load_components()) {
         log::error!("Server Config Error\n{}", e);
         // moonraker returns True here, which results in exit(True)

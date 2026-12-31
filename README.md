@@ -26,6 +26,9 @@ back to the original.
 | The database has a thread of its own, and listings are read on other threads | Everyone waited while one client's request read or wrote the disk |
 | Pages of other websites are refused unless `cors_domains` has them, and a client is trusted for its address only when it used an IP address or a local name, or one `cors_domains` or `allowed_hosts` has | Moonraker's own checks since December 2026. A name such as `printer.example.com` needs a line in `cors_domains` |
 | A panic ends the request it is in, and is logged | It could leave a client without an answer, or stop the file manager |
+| It answers systemd's watchdog, and only while it answers its own requests | A server that hangs, or never got its port, is started again |
+| A soft limit on its memory isn't passed on to the programs it runs | ffmpeg needs more memory than the server may have |
+| `--unsupported <configfile>` names the sections it would leave out | What installs it can say so before it takes over |
 | Announcements are fetched only with an `[announcements]` section, and `usb.ids` never | It connects to nothing the configuration doesn't ask for. USB devices keep the names they give themselves, or those of a `usb.ids` that is already there |
 | One pinned toolchain and container build, checks for every push, no releases | A build can be repeated and compared |
 

@@ -54,6 +54,8 @@ pub enum Limit {
     /// a file's size in bytes, which stands in for a full disk
     FileSize(u64),
     OpenFiles(u64),
+    /// its own memory, as a service's soft limit
+    Memory(u64),
 }
 
 pub struct Server {
@@ -106,15 +108,16 @@ impl Server {
         cmd.arg("-d").arg(&folder.0).stdout(Stdio::null()).stderr(std::fs::File::create(folder.0.join("stderr.txt")).unwrap()).env("TMPDIR", folder.0.join("tmp"));
         cmd.envs(env.iter().copied());
         if let Some(limit) = limit {
-            let (resource, max) = match limit {
-                Limit::FileSize(n) => (libc::RLIMIT_FSIZE, n),
-                Limit::OpenFiles(n) => (libc::RLIMIT_NOFILE, n),
+            let (resource, soft, hard) = match limit {
+                Limit::FileSize(n) => (libc::RLIMIT_FSIZE, n, n),
+                Limit::OpenFiles(n) => (libc::RLIMIT_NOFILE, n, n),
+                Limit::Memory(n) => (libc::RLIMIT_DATA, n, libc::RLIM_INFINITY),
             };
             use std::os::unix::process::CommandExt;
             // SAFETY: signal and setrlimit are async-signal-safe, and the limit outlives the call
             unsafe {
                 cmd.pre_exec(move || {
-                    let limit = libc::rlimit { rlim_cur: max as libc::rlim_t, rlim_max: max as libc::rlim_t };
+                    let limit = libc::rlimit { rlim_cur: soft as libc::rlim_t, rlim_max: hard as libc::rlim_t };
                     libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
                     match libc::setrlimit(resource, &limit) {
                         0 => Ok(()),
