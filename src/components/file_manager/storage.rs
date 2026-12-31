@@ -11,6 +11,7 @@ use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub const METADATA_NAMESPACE: &str = "gcode_metadata";
 pub const METADATA_VERSION: i64 = 3;
@@ -18,12 +19,15 @@ pub const METADATA_VERSION: i64 = 3;
 /// A metadata request: its options and the event set when it is done
 type PendingRequest = (Map<String, Value>, Rc<AsyncEvent>);
 
+/// Every file's metadata. A listing on another thread reads it as it was when asked for
+pub type MetadataMap = IndexMap<String, Arc<Value>>;
+
 pub struct MetadataStorage {
     enable_object_proc: bool,
     default_timeout: f64,
     gc_path: RefCell<String>,
     mddb: NamespaceWrapper,
-    metadata: RefCell<IndexMap<String, Value>>,
+    metadata: RefCell<Arc<MetadataMap>>,
     pending_requests: RefCell<IndexMap<String, PendingRequest>>,
     busy: Cell<bool>,
     processors: RefCell<IndexMap<String, Value>>,
@@ -43,13 +47,13 @@ impl MetadataStorage {
             let _ = mddb.clear();
             let _ = db.insert_item_sync("moonraker", &json!("file_manager.metadata_version"), json!(METADATA_VERSION));
         }
-        let metadata: IndexMap<String, Value> = mddb.as_dict().into_iter().collect();
+        let metadata: MetadataMap = mddb.as_dict().into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
         let ms = Rc::new(MetadataStorage {
             enable_object_proc,
             default_timeout,
             gc_path: RefCell::new(String::new()),
             mddb,
-            metadata: RefCell::new(metadata),
+            metadata: RefCell::new(Arc::new(metadata)),
             pending_requests: RefCell::new(IndexMap::new()),
             busy: Cell::new(false),
             processors: RefCell::new(IndexMap::new()),
@@ -69,24 +73,20 @@ impl MetadataStorage {
         for fname in keys {
             let fpath = path_join(&gc, &fname);
             if !Path::new(&fpath).is_file() {
-                self.metadata.borrow_mut().shift_remove(&fname);
+                self.take(&fname);
                 del_keys.push(fname);
             } else {
                 let mut need_sync = false;
-                let mut md = self.metadata.borrow_mut();
-                if let Some(thumbs) = md.get_mut(&fname).and_then(|m| m.get_mut("thumbnails")).and_then(|t| t.as_array_mut()) {
+                let mut md = self.get(&fname).unwrap_or(Value::Null);
+                if let Some(thumbs) = md.get_mut("thumbnails").and_then(|t| t.as_array_mut()) {
                     for t in thumbs.iter_mut() {
                         if let Some(o) = t.as_object_mut() {
-                            if o.shift_remove("data").is_some() {
-                                need_sync = true;
-                            }
+                            need_sync |= o.shift_remove("data").is_some();
                         }
                     }
                 }
                 if need_sync {
-                    let v = md.get(&fname).cloned().unwrap();
-                    drop(md);
-                    let _ = self.mddb.insert(&fname, v);
+                    self.insert(&fname, md);
                 }
             }
         }
@@ -108,18 +108,32 @@ impl MetadataStorage {
             return;
         }
         if !self.gc_path.borrow().is_empty() {
-            self.metadata.borrow_mut().clear();
+            *self.metadata.borrow_mut() = Default::default();
             let _ = self.mddb.clear();
         }
         *self.gc_path.borrow_mut() = path.to_string();
     }
 
     pub fn get(&self, key: &str) -> Option<Value> {
-        self.metadata.borrow().get(key).cloned()
+        self.metadata.borrow().get(key).map(|v| (**v).clone())
+    }
+
+    /// Every file's metadata as it is now
+    pub fn all(&self) -> Arc<MetadataMap> {
+        self.metadata.borrow().clone()
+    }
+
+    fn put(&self, key: &str, value: Value) {
+        Arc::make_mut(&mut self.metadata.borrow_mut()).insert(key.to_string(), Arc::new(value));
+    }
+
+    fn take(&self, key: &str) -> Option<Value> {
+        let md = Arc::make_mut(&mut self.metadata.borrow_mut()).swap_remove(key);
+        md.map(Arc::unwrap_or_clone)
     }
 
     pub fn insert(&self, key: &str, value: Value) {
-        self.metadata.borrow_mut().insert(key.to_string(), value.clone());
+        self.put(key, value.clone());
         let _ = self.mddb.insert(key, value);
     }
 
@@ -165,7 +179,7 @@ impl MetadataStorage {
             return false;
         }
         let md = self.metadata.borrow();
-        let default = json!({"size": "", "modified": 0});
+        let default = Arc::new(json!({"size": "", "modified": 0}));
         let m = md.get(fname).unwrap_or(&default);
         for field in ["size", "modified"] {
             if m.get(field) != path_info.get(field) {
@@ -184,7 +198,7 @@ impl MetadataStorage {
         let keys: Vec<String> = self.metadata.borrow().keys().cloned().collect();
         for f in keys {
             if f.starts_with(&dir_name) {
-                if let Some(md) = self.metadata.borrow_mut().shift_remove(&f) {
+                if let Some(md) = self.take(&f) {
                     if md.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
                         del.insert(f, md);
                     }
@@ -192,14 +206,13 @@ impl MetadataStorage {
             }
         }
         if !del.is_empty() {
-            let keys: Vec<String> = del.keys().cloned().collect();
-            let _ = self.mddb.delete_batch(&keys);
+            let _ = self.mddb.delete_batch(&del.keys().cloned().collect::<Vec<_>>());
             self.remove_thumbs(&del);
         }
     }
 
     pub fn remove_file_metadata(&self, fname: &str) {
-        let md = self.metadata.borrow_mut().shift_remove(fname);
+        let md = self.take(fname);
         if let Some(md) = md {
             let _ = self.mddb.pop(fname, Some(Value::Null));
             let mut m = Map::new();
@@ -242,9 +255,9 @@ impl MetadataStorage {
         for f in keys {
             if f.starts_with(&prev) {
                 let new_f = path_join(new_dir, &f[prev.len()..]);
-                let md = self.metadata.borrow_mut().shift_remove(&f);
+                let md = self.take(&f);
                 if let Some(md) = md {
-                    self.metadata.borrow_mut().insert(new_f.clone(), md);
+                    self.put(&new_f, md);
                     src.push(f);
                     dst.push(new_f);
                 }
@@ -258,17 +271,17 @@ impl MetadataStorage {
     /// Returns Ok(true) when metadata was moved (thumbnail move pending in the
     /// returned future), Ok(false) when a rescan is required
     pub async fn move_file_metadata(&self, prev: &str, new: &str) -> bool {
-        let md = self.metadata.borrow_mut().shift_remove(prev);
+        let md = self.take(prev);
         let md = match md {
             None => {
-                if self.metadata.borrow_mut().shift_remove(new).is_some() {
+                if self.take(new).is_some() {
                     let _ = self.mddb.pop(new, Some(Value::Null));
                 }
                 return false;
             }
             Some(m) => m,
         };
-        self.metadata.borrow_mut().insert(new.to_string(), md.clone());
+        self.put(new, md.clone());
         let _ = self.mddb.move_batch(&[prev.to_string()], &[new.to_string()]);
         self.move_thumbnails(prev, new, &md).await;
         true

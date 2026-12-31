@@ -2,6 +2,7 @@
 // (port of moonraker/components/file_manager/file_manager.py)
 
 pub mod observer;
+mod paths;
 pub mod storage;
 mod sync_lock;
 pub mod upload;
@@ -18,7 +19,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-pub use storage::MetadataStorage;
+pub use paths::file_exists;
+use paths::{is_inside, PathRules, SharedList};
+pub use storage::{MetadataMap, MetadataStorage};
+use std::sync::Arc;
 pub use sync_lock::*;
 
 pub const VALID_GCODE_EXTS: [&str; 5] = [".gcode", ".g", ".gco", ".ufp", ".nc"];
@@ -41,9 +45,8 @@ pub fn path_join(a: &str, b: &str) -> String {
 // ***** File Manager *****
 
 pub struct FileManager {
-    reserved_paths: RefCell<IndexMap<String, (PathBuf, bool)>>,
-    full_access_roots: RefCell<IndexSet<String>>,
-    file_paths: RefCell<IndexMap<String, String>>,
+    paths: RefCell<Arc<PathRules>>,
+    file_lists: RefCell<HashMap<String, Rc<SharedList>>>,
     datapath: PathBuf,
     pub gcode_metadata: Rc<MetadataStorage>,
     pub sync_lock: Rc<NotifySyncLock>,
@@ -102,9 +105,8 @@ impl FileManager {
         }
         let observer = Observer::new(config, use_inotify)?;
         let fm = Rc::new(FileManager {
-            reserved_paths: RefCell::new(IndexMap::new()),
-            full_access_roots: RefCell::new(IndexSet::new()),
-            file_paths: RefCell::new(IndexMap::new()),
+            paths: Default::default(),
+            file_lists: Default::default(),
             datapath: datapath.clone(),
             gcode_metadata,
             sync_lock,
@@ -186,6 +188,15 @@ impl FileManager {
         Ok(fm)
     }
 
+    /// The roots and what may be done in them, as they are now, for a thread that reads the disk
+    fn paths(&self) -> Arc<PathRules> {
+        self.paths.borrow().clone()
+    }
+
+    fn change_paths<T>(&self, f: impl FnOnce(&mut PathRules) -> T) -> T {
+        f(Arc::make_mut(&mut self.paths.borrow_mut()))
+    }
+
     pub fn start_file_observer(self: &Rc<Self>) {
         self.observer.initialize();
     }
@@ -203,7 +214,7 @@ impl FileManager {
         let s: Vec<String> = paths.iter().map(|(k, v)| format!("{}: {}", k, crate::pyfmt::py_str(v))).collect();
         log::debug!("\nUpdating Fixed Paths:\n{}", s.join("\n"));
         if let Some(kp) = paths.get("klipper_path").and_then(|v| v.as_str()) {
-            self.reserved_paths.borrow_mut().shift_remove("klipper");
+            self.change_paths(|p| p.reserved.shift_remove("klipper"));
             self.add_reserved_path("klipper", Path::new(kp), true);
             self.register_directory("config_examples", Some(&path_join(kp, "config")), false);
             self.register_directory("docs", Some(&path_join(kp, "docs")), false);
@@ -214,7 +225,7 @@ impl FileManager {
         }
         if self.check_klipper_path {
             let cfg_file = paths.get("config_file").and_then(|v| v.as_str()).map(String::from);
-            let cfg_parent = self.file_paths.borrow().get("config").cloned();
+            let cfg_parent = self.paths().roots.get("config").cloned();
             if let (Some(cf), Some(cp)) = (cfg_file, cfg_parent) {
                 let cfg_path = utils::expand_user(&cf);
                 let par = PathBuf::from(&cp);
@@ -239,7 +250,7 @@ impl FileManager {
 
     pub fn validate_gcode_path(&self, gc_path: &str) {
         let gc_dir = utils::expand_user(gc_path);
-        let expected = match self.file_paths.borrow().get("gcodes").cloned() {
+        let expected = match self.paths().roots.get("gcodes").cloned() {
             Some(e) => e,
             None => return,
         };
@@ -270,11 +281,11 @@ impl FileManager {
     }
 
     pub fn disable_write_access(&self) {
-        self.full_access_roots.borrow_mut().clear();
+        self.change_paths(|p| p.full_access.clear());
     }
 
     pub fn check_write_enabled(&self) -> Result<(), ServerError> {
-        if self.full_access_roots.borrow().is_empty() {
+        if self.paths().full_access.is_empty() {
             return Err(ServerError::bad("Write access is currently disabled.  Check notifications for warnings."));
         }
         Ok(())
@@ -310,7 +321,7 @@ impl FileManager {
             if !utils::access_write(Path::new(&path)) {
                 missing.push("WRITE");
             }
-            self.full_access_roots.borrow_mut().insert(root.to_string());
+            self.change_paths(|p| p.full_access.insert(root.to_string()));
         }
         if !missing.is_empty() {
             server().add_log_rollover_item(
@@ -323,9 +334,9 @@ impl FileManager {
                 true,
             );
         }
-        let cur = self.file_paths.borrow().get(root).cloned().unwrap_or_default();
+        let cur = self.get_directory(root);
         if path != cur {
-            self.file_paths.borrow_mut().insert(root.to_string(), path.clone());
+            self.change_paths(|p| p.roots.insert(root.to_string(), path.clone()));
             server().app().register_static_file_handler(root, &path, false);
             if root == "gcodes" {
                 self.gcode_metadata.update_gcode_path(&path);
@@ -340,72 +351,48 @@ impl FileManager {
     }
 
     pub fn check_reserved_path(&self, req_path: &str, need_write: bool) -> Result<(), ServerError> {
-        if self.check_reserved_path_inner(req_path, need_write, true)? {
-            // unreachable with raise_error
-        }
-        Ok(())
+        self.paths().check_reserved_path(req_path, need_write)
     }
 
     pub fn is_reserved_path(&self, req_path: &str, need_write: bool) -> bool {
-        self.check_reserved_path_inner(req_path, need_write, false).unwrap_or(true)
-    }
-
-    fn check_reserved_path_inner(&self, req_path: &str, need_write: bool, raise_error: bool) -> Result<bool, ServerError> {
-        let rp = utils::resolve_path(&utils::expand_user(req_path));
-        if rp.components().any(|c| c.as_os_str() == ".git") {
-            if raise_error {
-                return Err(ServerError::new("Access to .git folders is forbidden", 403));
-            }
-            return Ok(true);
-        }
-        for (name, (res_path, can_read)) in self.reserved_paths.borrow().iter() {
-            let contained = res_path == &rp || rp.ancestors().skip(1).any(|a| a == res_path);
-            if contained && (need_write || !can_read) {
-                if !raise_error {
-                    return Ok(true);
-                }
-                let fname = rp.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                return Err(ServerError::new(format!("Access to file {} forbidden by reserved path '{}'", fname, name), 403));
-            }
-        }
-        Ok(false)
+        self.paths().is_reserved_path(req_path, need_write)
     }
 
     pub fn add_reserved_path(&self, name: &str, res_path: &Path, read_access: bool) -> bool {
-        if self.reserved_paths.borrow().contains_key(name) {
+        if self.paths().reserved.contains_key(name) {
             return false;
         }
         let rp = utils::resolve_path(&utils::expand_user(&res_path.to_string_lossy()));
-        self.reserved_paths.borrow_mut().insert(name.to_string(), (rp, read_access));
+        self.change_paths(|p| p.reserved.insert(name.to_string(), (rp, read_access)));
         true
     }
 
     pub fn get_directory(&self, root: &str) -> String {
-        self.file_paths.borrow().get(root).cloned().unwrap_or_default()
+        self.paths.borrow().roots.get(root).cloned().unwrap_or_default()
     }
 
     /// file_paths: root -> path
     pub fn file_paths(&self) -> Map<String, Value> {
-        self.file_paths.borrow().iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect()
+        self.paths().roots.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect()
     }
 
     pub fn full_access_roots(&self) -> Vec<String> {
-        self.full_access_roots.borrow().iter().cloned().collect()
+        self.paths().full_access.iter().cloned().collect()
     }
 
     pub fn get_registered_dirs(&self) -> Vec<String> {
-        self.file_paths.borrow().keys().cloned().collect()
+        self.paths().roots.keys().cloned().collect()
     }
 
     pub fn get_relative_path(&self, root: &str, full_path: &str) -> String {
-        match self.file_paths.borrow().get(root) {
-            Some(rd) if full_path.starts_with(rd.as_str()) => relpath(full_path, rd),
+        match self.paths.borrow().roots.get(root) {
+            Some(rd) if is_inside(full_path, rd) => relpath(full_path, rd),
             _ => String::new(),
         }
     }
 
     pub fn get_full_path(&self, root: &str, relative: &str) -> Result<PathBuf, ServerError> {
-        let rd = self.file_paths.borrow().get(root).cloned().ok_or_else(|| ServerError::bad(format!("Unknown root {}", root)))?;
+        let rd = self.paths().roots.get(root).cloned().ok_or_else(|| ServerError::bad(format!("Unknown root {}", root)))?;
         Ok(PathBuf::from(rd).join(relative))
     }
 
@@ -414,23 +401,12 @@ impl FileManager {
     }
 
     pub fn check_file_exists(&self, root: &str, filename: &str, modified: Option<f64>) -> bool {
-        let rd = match self.file_paths.borrow().get(root) {
-            Some(r) => r.clone(),
-            None => return false,
-        };
-        let fp = PathBuf::from(rd).join(filename);
-        if fp.is_file() {
-            return match modified {
-                None => true,
-                Some(m) => std::fs::metadata(&fp).map(|meta| is_close(st_mtime(&meta), m)).unwrap_or(false),
-            };
-        }
-        false
+        file_exists(&self.get_directory(root), filename, modified)
     }
 
     pub fn can_access_path(&self, path: &str) -> bool {
         let p = utils::resolve_path(&utils::expand_user(path));
-        for reg in self.file_paths.borrow().values() {
+        for reg in self.paths().roots.values() {
             let rr = utils::resolve_path(Path::new(reg));
             if p.ancestors().skip(1).any(|a| a == rr) {
                 return !self.is_reserved_path(&p.to_string_lossy(), false);
@@ -448,12 +424,18 @@ impl FileManager {
     }
 
     pub fn full_access(&self, root: &str) -> bool {
-        self.full_access_roots.borrow().contains(root)
+        self.paths.borrow().full_access.contains(root)
     }
 
     async fn handle_filelist_request(self: Rc<Self>, req: WebRequest) -> ApiResult {
         let root = req.get_str_or("root", "gcodes");
-        Ok(Value::Array(self.get_file_list_formatted(&root)?))
+        let shared = self.file_lists.borrow_mut().entry(root.clone()).or_default().clone();
+        // a root that doesn't exist isn't remembered
+        let list = shared.get(self.paths(), root.clone()).await;
+        if list.is_err() {
+            self.file_lists.borrow_mut().remove(&root);
+        }
+        list.map(Value::Array)
     }
 
     async fn handle_metadata_request(self: Rc<Self>, req: WebRequest) -> ApiResult {
@@ -495,8 +477,8 @@ impl FileManager {
 
     async fn handle_list_roots(self: Rc<Self>, _req: WebRequest) -> ApiResult {
         let list: Vec<Value> = self
-            .file_paths
-            .borrow()
+            .paths()
+            .roots
             .iter()
             .map(|(name, path)| json!({"name": name, "path": path, "permissions": if self.full_access(name) { "rw" } else { "r" }}))
             .collect();
@@ -531,7 +513,8 @@ impl FileManager {
         let rt = req.get_request_type();
         if rt == RequestType::GET {
             let ext = req.get_boolean_or("extended", false)?;
-            return self.list_directory(&dir_path, &root, ext).map(Value::Object);
+            let (rules, metadata) = (self.paths(), ext.then(|| self.gcode_metadata.all()));
+            return blocking(move || rules.list_directory(&dir_path, &root, metadata.as_deref())).await.map(Value::Object);
         }
         let _g = self.sync_lock.acquire().await;
         self.check_reserved_path(&dir_path, true)?;
@@ -581,7 +564,7 @@ impl FileManager {
         let is_printing = kconn.is_ready() && (state == "printing" || state == "paused");
         if !loaded.is_empty() && is_printing {
             if Path::new(requested_path).is_dir() {
-                if full_path.starts_with(requested_path) {
+                if is_inside(&full_path, requested_path) {
                     return Err(ServerError::new("File currently in use", 403));
                 }
             } else if full_path == requested_path {
@@ -592,28 +575,7 @@ impl FileManager {
     }
 
     pub fn convert_request_path(&self, request_path: &str) -> Result<(String, String), ServerError> {
-        let norm = os_normpath(request_path);
-        let trimmed = norm.trim_matches('/');
-        let mut parts = trimmed.splitn(2, '/');
-        let root = parts.next().unwrap_or("").to_string();
-        let rest = parts.next();
-        let root_path = self
-            .file_paths
-            .borrow()
-            .get(&root)
-            .cloned()
-            .ok_or_else(|| ServerError::bad(format!("Invalid root path ({})", root)))?;
-        let mut dest = root_path.clone();
-        if let Some(r) = rest {
-            dest = abspath(&path_join(&dest, r));
-            if !dest.starts_with(&root_path) {
-                return Err(ServerError::bad(format!(
-                    "Invalid path request, '{}'' is outside root '{}'",
-                    request_path, root
-                )));
-            }
-        }
-        Ok((root, dest))
+        self.paths().convert_request_path(request_path)
     }
 
     async fn handle_file_move_copy(self: Rc<Self>, req: WebRequest) -> ApiResult {
@@ -795,85 +757,18 @@ impl FileManager {
         Ok(())
     }
 
-    pub fn list_directory(&self, path: &str, root: &str, is_extended: bool) -> Result<Map<String, Value>, ServerError> {
-        if !Path::new(path).is_dir() {
-            return Err(ServerError::bad(format!("Directory does not exist ({})", path)));
-        }
-        self.check_reserved_path(path, false)?;
-        let mut dirs = Vec::new();
-        let mut files = Vec::new();
-        for e in std::fs::read_dir(path)?.flatten() {
-            let fname = e.file_name().to_string_lossy().to_string();
-            let full = path_join(path, &fname);
-            let fp = Path::new(&full);
-            if !fp.exists() {
-                continue;
-            }
-            let mut info = self.get_path_info(&full, root, true)?;
-            if fp.is_dir() {
-                info.insert("dirname".into(), json!(fname));
-                dirs.push(Value::Object(info));
-            } else if fp.is_file() {
-                info.insert("filename".into(), json!(fname));
-                let ext = utils::splitext_ext(&fname).to_lowercase();
-                if root == "gcodes" && VALID_GCODE_EXTS.contains(&ext.as_str()) && is_extended {
-                    let rel = self.get_relative_path(root, &full);
-                    if let Some(Value::Object(md)) = self.gcode_metadata.get(&rel) {
-                        for (k, v) in md {
-                            info.insert(k, v);
-                        }
-                    }
-                }
-                files.push(Value::Object(info));
-            }
-        }
-        let mut out = Map::new();
-        out.insert("dirs".into(), Value::Array(dirs));
-        out.insert("files".into(), Value::Array(files));
-        out.insert("disk_usage".into(), disk_usage(path));
-        out.insert("root_info".into(), json!({"name": root, "permissions": if self.full_access(root) { "rw" } else { "r" }}));
-        Ok(out)
-    }
-
     pub fn get_path_info(&self, path: &str, root: &str, raise_error: bool) -> Result<Map<String, Value>, ServerError> {
-        let p = Path::new(path);
-        let real = utils::resolve_path(p);
-        let meta = match std::fs::metadata(p) {
-            Ok(m) => m,
-            Err(e) => {
-                if raise_error {
-                    return Err(ServerError::exc(py_os_error(&e, path)));
-                }
+        match self.paths().get_path_info(path, root) {
+            Ok(info) => Ok(info),
+            Err(e) if raise_error => Err(ServerError::exc(py_os_error(&e, path))),
+            Err(_) => {
                 let mut m = Map::new();
                 m.insert("modified".into(), json!(0));
                 m.insert("size".into(), json!(0));
                 m.insert("permissions".into(), json!(""));
-                return Ok(m);
+                Ok(m)
             }
-        };
-        let permissions = if real.components().any(|c| c.as_os_str() == ".git") {
-            ""
-        } else {
-            let mut perm = "rw";
-            if !self.full_access(root) || (p.is_symlink() && p.is_file()) {
-                perm = "r";
-            }
-            for (_, (res_path, can_read)) in self.reserved_paths.borrow().iter() {
-                if res_path == &real || real.ancestors().skip(1).any(|a| a == res_path) {
-                    if !can_read {
-                        perm = "";
-                        break;
-                    }
-                    perm = "r";
-                }
-            }
-            perm
-        };
-        let mut m = Map::new();
-        m.insert("modified".into(), utils::float_value(st_mtime(&meta)));
-        m.insert("size".into(), json!(meta.len()));
-        m.insert("permissions".into(), json!(permissions));
-        Ok(m)
+        }
     }
 
     pub fn gen_temp_upload_path(&self) -> String {
@@ -906,7 +801,7 @@ impl FileManager {
     fn parse_upload_args(&self, args: &Map<String, Value>) -> Result<UploadInfo, ServerError> {
         let filename_arg = args.get("filename").map(crate::pyfmt::py_str).ok_or_else(|| ServerError::bad("No file name specified in upload form"))?;
         let root = args.get("root").map(crate::pyfmt::py_str).unwrap_or_else(|| "gcodes".into()).to_lowercase();
-        let root_path = self.file_paths.borrow().get(&root).cloned().ok_or_else(|| ServerError::bad(format!("Root {} not available", root)))?;
+        let root_path = self.paths().roots.get(&root).cloned().ok_or_else(|| ServerError::bad(format!("Root {} not available", root)))?;
         let mut dir_path = args.get("path").map(crate::pyfmt::py_str).unwrap_or_default().trim_start_matches('/').to_string();
         let (mut filename, mut dest_path);
         if Path::new(&root_path).is_file() {
@@ -920,7 +815,7 @@ impl FileManager {
             }
             dest_path = abspath(&path_join(&root_path, &filename));
         }
-        if !dest_path.starts_with(&root_path) {
+        if !is_inside(&dest_path, &root_path) {
             return Err(ServerError::bad(format!("Cannot write to path: {}", dest_path)));
         }
         let start_print = args.get("print").map(crate::pyfmt::py_str).as_deref() == Some("true");
@@ -1015,93 +910,14 @@ impl FileManager {
     }
 
     /// get_file_list(root) as a mapping of relative paths to path info
+    #[cfg(feature = "plugins")]
     pub fn get_file_list(&self, root: &str) -> Result<IndexMap<String, Map<String, Value>>, ServerError> {
-        use std::os::unix::fs::MetadataExt;
-        let path = self.file_paths.borrow().get(root).cloned();
-        let path = match path {
-            Some(p) if Path::new(&p).is_dir() => p,
-            other => {
-                let msg = format!(
-                    "Failed to build file list, invalid path: {}: {}",
-                    root,
-                    other.unwrap_or_else(|| "None".into())
-                );
-                log::info!("{}", msg);
-                return Err(ServerError::bad(msg));
-            }
-        };
-        log::info!("Updating File List <{}>...", root);
-        let st = std::fs::metadata(&path)?;
-        let mut visited = std::collections::HashSet::new();
-        visited.insert((st.dev(), st.ino()));
-        let mut filelist = IndexMap::new();
-        let mut stack = vec![path.clone()];
-        // os.walk is top down, process directories in discovery order
-        let mut queue = std::collections::VecDeque::new();
-        queue.push_back(stack.pop().unwrap());
-        while let Some(dir) = queue.pop_front() {
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(r) => r,
-                Err(_) => continue,
-            };
-            let mut dirs = Vec::new();
-            let mut files = Vec::new();
-            for e in entries.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                let full = path_join(&dir, &name);
-                if Path::new(&full).is_dir() {
-                    dirs.push(name);
-                } else {
-                    files.push(name);
-                }
-            }
-            let mut scan = Vec::new();
-            for d in dirs {
-                let full = path_join(&dir, &d);
-                let meta = match std::fs::metadata(&full) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                if visited.insert((meta.dev(), meta.ino())) && !self.is_reserved_path(&full, false) {
-                    scan.push(full);
-                }
-            }
-            for name in files {
-                let ext = utils::splitext_ext(&name).to_lowercase();
-                if root == "gcodes" && !VALID_GCODE_EXTS.contains(&ext.as_str()) {
-                    continue;
-                }
-                let full = path_join(&dir, &name);
-                if !Path::new(&full).exists() {
-                    continue;
-                }
-                let fname = full[path.len() + 1..].to_string();
-                let info = self.get_path_info(&full, root, true)?;
-                filelist.insert(fname, info);
-            }
-            // os.walk visits subdirectories depth first after the parent
-            for s in scan.into_iter().rev() {
-                queue.push_front(s);
-            }
-        }
-        Ok(filelist)
+        self.paths().get_file_list(root)
     }
 
+    #[cfg(feature = "plugins")]
     pub fn get_file_list_formatted(&self, root: &str) -> Result<Vec<Value>, ServerError> {
-        let fl = self.get_file_list(root)?;
-        let mut names: Vec<&String> = fl.keys().collect();
-        names.sort_by_key(|n| n.to_lowercase());
-        Ok(names
-            .into_iter()
-            .map(|n| {
-                let mut m = Map::new();
-                m.insert("path".into(), json!(n));
-                for (k, v) in &fl[n] {
-                    m.insert(k.clone(), v.clone());
-                }
-                Value::Object(m)
-            })
-            .collect())
+        self.paths().get_file_list_formatted(root)
     }
 
     pub fn get_file_metadata(&self, filename: &str) -> Value {
@@ -1116,7 +932,7 @@ impl FileManager {
         let directory = directory.strip_prefix('/').unwrap_or(directory);
         let mut parts = directory.splitn(2, '/');
         let root = parts.next().unwrap_or("").to_string();
-        let path = self.file_paths.borrow().get(&root).cloned().ok_or_else(|| ServerError::bad(format!("Invalid Directory Request: {}", directory)))?;
+        let path = self.paths().roots.get(&root).cloned().ok_or_else(|| ServerError::bad(format!("Invalid Directory Request: {}", directory)))?;
         let dir_path = match parts.next() {
             None => path,
             Some(r) => path_join(&path, r),
@@ -1124,7 +940,7 @@ impl FileManager {
         if !Path::new(&dir_path).is_dir() {
             return Err(ServerError::bad(format!("Directory does not exist ({})", dir_path)));
         }
-        let fl = self.list_directory(&dir_path, &root, false)?;
+        let fl = self.paths().list_directory(&dir_path, &root, None)?;
         if simple_format {
             let mut out = Vec::new();
             for d in fl["dirs"].as_array().unwrap() {
@@ -1158,7 +974,9 @@ impl FileManager {
             }
         }
         self.sync_lock.setup("delete_file", Path::new(&full_path), false)?;
-        std::fs::remove_file(&full_path).map_err(|e| ServerError::exc(py_os_error(&e, &full_path)))?;
+        // freeing a large file's blocks takes a while
+        let path = full_path.clone();
+        blocking(move || std::fs::remove_file(&path).map_err(|e| ServerError::exc(py_os_error(&e, &path)))).await?;
         self.observer.on_item_delete(&root, &full_path, false);
         Ok(self.sched_changed_event("delete_file", &root, &full_path, None, None, false))
     }
@@ -1205,6 +1023,11 @@ impl FileManager {
             h.abort();
         }
     }
+}
+
+/// Runs what waits for the disk on another thread
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, ServerError> + Send + 'static) -> Result<T, ServerError> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| ServerError::exc(e.to_string()))?
 }
 
 pub struct UploadInfo {
