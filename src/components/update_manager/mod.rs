@@ -736,12 +736,6 @@ impl UpdateManager {
             }
         }
         let mut need_notify = false;
-        let machine = srv.get::<Machine>();
-        if machine.map(|m| m.validation_enabled()).unwrap_or(false) {
-            log::info!("update_manger: Install validation pending, bypassing initial refresh");
-            self.initial_refresh_complete.set(true);
-            return;
-        }
         {
             let _g = self.cmd_request_lock.lock().await;
             for (_, updater) in self.updaters() {
@@ -852,9 +846,7 @@ impl UpdateManager {
 
     fn is_busy(&self) -> bool {
         let srv = server();
-        let machine = srv.get::<Machine>();
-        machine.map(|m| m.validation_enabled()).unwrap_or(false)
-            || self.cmd_helper.is_update_busy()
+        self.cmd_helper.is_update_busy()
             || srv.klippy().is_printing()
             || !self.initial_refresh_complete.get()
     }

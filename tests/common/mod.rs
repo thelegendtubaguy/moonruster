@@ -1,0 +1,306 @@
+// The built server on a temporary folder, with a stand-in Klipper socket
+#![allow(dead_code)]
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub type WebSocket = tokio_tungstenite::tungstenite::WebSocket<TcpStream>;
+pub use tokio_tungstenite::tungstenite::Message;
+
+static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A folder of its own for one test, removed when it ends
+pub struct Folder(pub PathBuf);
+
+impl Folder {
+    pub fn new() -> Self {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("moonruster-test-{}-{}", std::process::id(), n));
+        std::fs::create_dir_all(&path).unwrap();
+        Folder(path)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub struct Response {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&self.body)))
+    }
+    pub fn result(&self) -> Value {
+        assert_eq!(self.status, 200, "{}", String::from_utf8_lossy(&self.body));
+        self.json()["result"].clone()
+    }
+}
+
+pub struct Server {
+    pub folder: Folder,
+    pub port: u16,
+    child: Child,
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+impl Server {
+    /// Starts the server with extra configuration sections
+    pub fn start(sections: &str) -> Self {
+        Self::start_in(Folder::new(), sections, &[])
+    }
+
+    pub fn start_in(folder: Folder, sections: &str, env: &[(&str, &str)]) -> Self {
+        let port = free_port();
+        for d in ["config", "gcodes", "logs", "comms", "database", "misc", "tmp"] {
+            std::fs::create_dir_all(folder.0.join(d)).unwrap();
+        }
+        // there, so it isn't fetched
+        std::fs::write(folder.0.join("misc/usb.ids"), "").unwrap();
+        let provider = if sections.contains("[machine]") { "" } else { "[machine]\nprovider: none\n" };
+        let conf = format!(
+            "[server]\nhost: 127.0.0.1\nport: {port}\nklippy_uds_address: {}\n[authorization]\ntrusted_clients:\n    127.0.0.0/8\n{provider}{sections}\n",
+            folder.0.join("comms/klippy.sock").display()
+        );
+        std::fs::write(folder.0.join("config/moonraker.conf"), conf).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_moonruster"));
+        cmd.arg("-d").arg(&folder.0).stdout(Stdio::null()).stderr(Stdio::null()).env("TMPDIR", folder.0.join("tmp"));
+        cmd.envs(env.iter().copied());
+        let child = cmd.spawn().unwrap();
+        let mut srv = Server { folder, port, child };
+        let limit = Instant::now() + Duration::from_secs(30);
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(srv.child.try_wait().unwrap().is_none(), "the server ended: {}", srv.log());
+            assert!(Instant::now() < limit, "the server did not start: {}", srv.log());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        srv
+    }
+
+    pub fn path(&self, rel: &str) -> PathBuf {
+        self.folder.0.join(rel)
+    }
+
+    pub fn log(&self) -> String {
+        std::fs::read_to_string(self.path("logs/moonraker.log")).unwrap_or_default()
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// A field of /proc/<pid>/status in kB
+    pub fn memory(&self, field: &str) -> u64 {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", self.pid())).unwrap();
+        let line = status.lines().find(|l| l.starts_with(field)).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    pub fn request(&self, method: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> Response {
+        let mut head = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+        for (k, v) in headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+        s.write_all(head.as_bytes()).unwrap();
+        // refused early, the server may stop reading: its answer still counts
+        let _ = s.write_all(body);
+        read_response(s)
+    }
+
+    pub fn get(&self, target: &str) -> Response {
+        self.request("GET", target, &[], b"")
+    }
+
+    pub fn post(&self, target: &str, body: &Value) -> Response {
+        self.request("POST", target, &[("Content-Type", "application/json")], body.to_string().as_bytes())
+    }
+
+    /// /server/files/upload of one file, with other form fields
+    pub fn upload(&self, name: &str, data: &[u8], fields: &[(&str, &str)]) -> Response {
+        let (ctype, body) = multipart(name, data, fields);
+        self.request("POST", "/server/files/upload", &[("Content-Type", &ctype)], &body)
+    }
+
+    pub fn websocket(&self) -> WebSocket {
+        let s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let url = format!("ws://127.0.0.1:{}/websocket", self.port);
+        tokio_tungstenite::tungstenite::client(url, s).unwrap().0
+    }
+
+    /// Waits until the condition holds
+    pub fn until(&self, what: &str, seconds: u64, mut f: impl FnMut(&Self) -> bool) {
+        let limit = Instant::now() + Duration::from_secs(seconds);
+        while !f(self) {
+            assert!(Instant::now() < limit, "timed out waiting: {what}\n{}", self.log());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Ends the server as systemd does, and gives its folder back
+    pub fn stop(mut self) -> Folder {
+        // SAFETY: kill takes no pointers, and the child has not been waited for
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        let _ = self.child.wait();
+        std::mem::replace(&mut self.folder, Folder(PathBuf::from("/nonexistent/moonruster")))
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub fn multipart(name: &str, data: &[u8], fields: &[(&str, &str)]) -> (String, Vec<u8>) {
+    let mut body = Vec::new();
+    for (k, v) in fields {
+        body.extend_from_slice(format!("--XX\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+    }
+    body.extend_from_slice(
+        format!("--XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes(),
+    );
+    body.extend_from_slice(data);
+    body.extend_from_slice(b"\r\n--XX--\r\n");
+    ("multipart/form-data; boundary=XX".into(), body)
+}
+
+fn read_response(s: TcpStream) -> Response {
+    let mut r = BufReader::new(s);
+    let mut line = String::new();
+    r.read_line(&mut line).unwrap();
+    let status = line.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or_else(|| panic!("no status in {line:?}"));
+    let (mut length, mut chunked) = (None, false);
+    loop {
+        line.clear();
+        r.read_line(&mut line).unwrap();
+        let l = line.trim().to_lowercase();
+        if l.is_empty() {
+            break;
+        }
+        if let Some(v) = l.strip_prefix("content-length:") {
+            length = v.trim().parse().ok();
+        }
+        chunked |= l.starts_with("transfer-encoding:") && l.contains("chunked");
+    }
+    let mut body = Vec::new();
+    if chunked {
+        loop {
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            let n = usize::from_str_radix(line.trim(), 16).unwrap();
+            let mut chunk = vec![0; n + 2];
+            r.read_exact(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+    } else if let Some(n) = length {
+        body = vec![0; n];
+        r.read_exact(&mut body).unwrap();
+    } else {
+        r.read_to_end(&mut body).unwrap();
+    }
+    Response { status, body }
+}
+
+/// Sends a JSON-RPC request over a websocket and returns its answer
+pub fn call(ws: &mut WebSocket, method: &str, params: Value) -> Value {
+    ws.send(Message::text(json!({"jsonrpc": "2.0", "method": method, "params": params, "id": 7}).to_string())).unwrap();
+    loop {
+        if let Message::Text(t) = ws.read().unwrap() {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["id"] == 7 {
+                return v;
+            }
+        }
+    }
+}
+
+/// Klipper's API socket, ready, answering every request
+pub struct Klippy {
+    clients: Arc<Mutex<Vec<UnixStream>>>,
+    pub requests: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Klippy {
+    /// Listens in the server's folder. `answer` replaces the usual answer to a method
+    pub fn listen(folder: &Path, answer: impl Fn(&str, &Value) -> Option<Value> + Send + Sync + 'static) -> Self {
+        std::fs::create_dir_all(folder.join("comms")).unwrap();
+        let sock = folder.join("comms/klippy.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(sock).unwrap();
+        let clients: Arc<Mutex<Vec<UnixStream>>> = Default::default();
+        let requests: Arc<Mutex<Vec<Value>>> = Default::default();
+        let (c, r, answer) = (clients.clone(), requests.clone(), Arc::new(answer));
+        std::thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                c.lock().unwrap().push(s.try_clone().unwrap());
+                let (r, answer) = (r.clone(), answer.clone());
+                std::thread::spawn(move || serve(s, r, &*answer));
+            }
+        });
+        Klippy { clients, requests }
+    }
+
+    /// Sends a message to the server, as Klipper sends its updates
+    pub fn send(&self, msg: &[u8]) -> bool {
+        let mut data = msg.to_vec();
+        data.push(3);
+        self.clients.lock().unwrap().iter_mut().all(|s| s.write_all(&data).is_ok())
+    }
+
+    pub fn status(&self, eventtime: f64, status: Value) -> bool {
+        self.send(json!({"method": "process_status_update", "params": {"eventtime": eventtime, "status": status}}).to_string().as_bytes())
+    }
+}
+
+fn serve(s: UnixStream, requests: Arc<Mutex<Vec<Value>>>, answer: &dyn Fn(&str, &Value) -> Option<Value>) {
+    let mut out = s.try_clone().unwrap();
+    let mut input = BufReader::new(s);
+    loop {
+        let mut buf = Vec::new();
+        if !matches!(input.read_until(3, &mut buf), Ok(n) if n > 0) {
+            return;
+        }
+        buf.pop();
+        let req: Value = serde_json::from_slice(&buf).unwrap();
+        requests.lock().unwrap().push(req.clone());
+        let method = req["method"].as_str().unwrap_or("").to_string();
+        let result = answer(&method, &req["params"]).unwrap_or_else(|| match method.as_str() {
+            "info" => json!({"state": "ready", "state_message": "Printer is ready", "software_version": "test", "klipper_path": "/tmp", "python_path": "/tmp/python"}),
+            "list_endpoints" => json!({"endpoints": ["info", "gcode/script", "objects/list", "objects/query", "objects/subscribe"]}),
+            "objects/list" => json!({"objects": ["webhooks", "virtual_sdcard", "print_stats", "toolhead", "display_status", "pause_resume"]}),
+            "objects/query" | "objects/subscribe" => json!({"eventtime": 1.0, "status": {"webhooks": {"state": "ready", "state_message": "Printer is ready"}}}),
+            _ => json!({}),
+        });
+        let mut data = json!({"id": req["id"], "result": result}).to_string().into_bytes();
+        data.push(3);
+        if out.write_all(&data).is_err() {
+            return;
+        }
+    }
+}

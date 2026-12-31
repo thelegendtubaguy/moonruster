@@ -18,10 +18,7 @@ fn err(e: crate::common::ServerError) -> PyError {
 }
 
 pub fn register(r: &mut Registry) {
-    r.method(mc!("validate_installation"), |a| {
-        let m = a.this::<crate::components::machine::Machine>()?;
-        crate::plugins::futures::rust_future(async move { Ok(py_bool(m.validate_installation().await)) })
-    });
+    r.method(mc!("validate_installation"), |_| crate::plugins::futures::rust_future(async move { Ok(py_bool(false)) }));
     r.method(mc!("sudo_password"), |a| Ok(a.this::<crate::components::machine::Machine>()?.sudo_password().map(|p| py_str(&p)).unwrap_or_else(none)));
     r.method(mc!("sudo_password.setter"), |a| {
         let pw = match opt(a, 0, "pwd") {
@@ -55,7 +52,7 @@ pub fn register(r: &mut Registry) {
     r.method(mc!("linux_user"), |a| Ok(py_str(&this(a)?.linux_user())));
     r.method(mc!("sudo_request_messages"), |a| to_py(&Value::from(this(a)?.sudo_request_messages())));
     r.method(mc!("is_service_allowed"), |a| Ok(py_bool(this(a)?.is_service_allowed(&arg(a, 0, "service")?.as_string()?))));
-    r.method(mc!("validation_enabled"), |a| Ok(py_bool(this(a)?.validation_enabled())));
+    r.method(mc!("validation_enabled"), |_| Ok(py_bool(false)));
     r.method(mc!("is_inside_container"), |a| Ok(py_bool(this(a)?.is_inside_container())));
     r.method(mc!("get_provider_type"), |a| Ok(py_str(&this(a)?.get_provider_type())));
     r.method(mc!("get_moonraker_service_info"), |a| to_py(&this(a)?.get_moonraker_service_info()));

@@ -451,11 +451,7 @@ impl Server {
             let cfg_file = self.app_arg_str("config_file");
             self.config().create_backup(&cfg_file);
         }
-        let mut restarting = false;
-        if let Some(machine) = self.get::<crate::components::machine::Machine>() {
-            restarting = machine.validate_installation().await;
-        }
-        if !restarting && start_server {
+        if start_server {
             self.start_server(true).await;
         }
         Ok(())

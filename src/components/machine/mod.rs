@@ -45,12 +45,10 @@ pub fn which(cmd: &str) -> Option<PathBuf> {
 mod libcamera;
 mod providers;
 mod sysinfo;
-mod validation;
 
 use providers::*;
 pub(crate) use sysinfo::parse_os_release;
 use sysinfo::*;
-use validation::*;
 
 // ***** Machine *****
 
@@ -65,7 +63,6 @@ pub struct Machine {
     pub system_info: RefCell<Map<String, Value>>,
     provider_type: String,
     provider: Rc<Provider>,
-    validator: Rc<InstallValidator>,
     sudo_requests: RefCell<Vec<(SudoCallback, String)>>,
     addr_cmd: Rc<ShellCommand>,
     iwgetid_cmd: Rc<ShellCommand>,
@@ -83,7 +80,6 @@ impl Component for Machine {
     async fn component_init(self: Rc<Self>) -> Result<(), ServerError> {
         let m = self.clone();
         spawn(async move { m.update_usb_ids(false).await });
-        self.validator.validation_init().await;
         self.provider.initialize().await?;
         if !self.inside_container.get() {
             let virt = self.provider.check_virt_status().await;
@@ -113,9 +109,6 @@ impl Component for Machine {
         self.init_done.set(true);
         self.init_notify.notify_waiters();
         Ok(())
-    }
-    async fn on_exit(self: Rc<Self>) {
-        self.validator.remove_announcement().await;
     }
 }
 
@@ -158,7 +151,13 @@ impl Machine {
             watchers: Default::default(),
         });
         log::info!("Using System Provider: {}", provider_type);
-        let validator = InstallValidator::new(config)?;
+        srv.load_component(config, "template")?;
+        // Moonraker's check of its own unit file and configuration, which rewrites
+        // both as root. What installs this program owns them, so the options are
+        // accepted and nothing is checked
+        for (option, default) in [("force_validation", false), ("validate_service", true), ("validate_config", true)] {
+            config.getboolean_or(option, default)?;
+        }
         let shell = srv.get::<ShellCommandFactory>().unwrap();
         let addr_cmd = shell.build_shell_command("ip -json -det address", None, None, None, false, None).map_err(|e| ConfigHelper::error(e.message))?;
         let iwgetbin = if Path::new("/sbin/iwgetid").exists() { "/sbin/iwgetid" } else { "iwgetid" };
@@ -174,7 +173,6 @@ impl Machine {
             system_info: RefCell::new(Map::new()),
             provider_type: provider_type.clone(),
             provider,
-            validator,
             sudo_requests: RefCell::new(Vec::new()),
             addr_cmd,
             iwgetid_cmd,
@@ -325,10 +323,6 @@ impl Machine {
         self.allowed_services.borrow().iter().any(|s| s == service) || r1.is_match(service) || r2.is_match(service)
     }
 
-    pub fn validation_enabled(&self) -> bool {
-        self.validator.validation_enabled.get()
-    }
-
     pub fn is_inside_container(&self) -> bool {
         self.inside_container.get()
     }
@@ -339,10 +333,6 @@ impl Machine {
 
     pub fn get_moonraker_service_info(&self) -> Value {
         self.moonraker_service_info.borrow().clone()
-    }
-
-    pub async fn validate_installation(self: &Rc<Self>) -> bool {
-        self.validator.perform_validation().await
     }
 
     pub async fn extract_service_info(&self, name: &str, pid: i64) -> Value {
