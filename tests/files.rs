@@ -96,7 +96,8 @@ fn an_upload_from_another_file_system_appears_at_once() {
         }
         if v["method"] == "notify_filelist_changed" {
             let change = &v["params"][0];
-            if change["item"]["path"] == ".thumbs" {
+            // the start's own backup of the configuration can still be announced
+            if change["item"]["root"] != "gcodes" || change["item"]["path"] == ".thumbs" {
                 continue;
             }
             assert_eq!((&change["action"], &change["item"]["path"]), (&json!("create_file"), &json!("a.gcode")), "{change}");
@@ -145,14 +146,9 @@ fn objects_are_marked_in_a_file_larger_than_the_memory() {
     std::fs::write(&gcode, &data).unwrap();
     let config = json!({"filename": "big.gcode", "gcode_dir": folder.0, "check_objects": true, "processors": []});
     std::fs::write(folder.0.join("cfg.json"), config.to_string()).unwrap();
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_moonruster"))
-        .args(["--metadata", "-c"])
-        .arg(folder.0.join("cfg.json"))
-        .env("TMPDIR", &folder.0)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_moonruster"));
+    cmd.args(["--metadata", "-c"]).arg(folder.0.join("cfg.json")).env("TMPDIR", &folder.0);
+    let mut child = spawn(cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()));
     let (mut peak, mut nice) = (0, 0);
     while child.try_wait().unwrap().is_none() {
         peak = peak.max(memory(child.id(), "VmHWM:").unwrap_or(0) / 1024);

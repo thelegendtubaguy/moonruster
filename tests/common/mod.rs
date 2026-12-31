@@ -62,8 +62,20 @@ pub struct Server {
     child: Child,
 }
 
+/// Held while a port is picked and while a program starts. Between its fork and
+/// its exec a program has a copy of every socket here, so it would keep the port
+/// open and take the first connections to it
+static STARTING: Mutex<()> = Mutex::new(());
+
+pub fn spawn(cmd: &mut Command) -> Child {
+    let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+    cmd.spawn().unwrap()
+}
+
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
 }
 
 impl Server {
@@ -110,7 +122,7 @@ impl Server {
                 });
             }
         }
-        let child = cmd.spawn().unwrap();
+        let child = spawn(&mut cmd);
         let mut srv = Server { folder, port, child };
         let limit = Instant::now() + Duration::from_secs(30);
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
@@ -223,6 +235,10 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            let stderr = std::fs::read_to_string(self.path("stderr.txt")).unwrap_or_default();
+            eprintln!("the server, port {}, ended: {:?}\n{stderr}\n{}", self.port, self.child.try_wait(), self.log());
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
