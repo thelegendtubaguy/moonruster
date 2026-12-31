@@ -371,7 +371,6 @@ mod py_module_tests {
             ("src/components/file_manager/storage.rs", "file_manager"),
             ("src/components/file_manager/observer/node.rs", "file_manager"),
             ("src/components/update_manager/mod.rs", "update_manager"),
-            ("src/components/update_manager/self_deploy.rs", "update_manager"),
             ("src/components/update_manager/base_deploy.rs", "base_deploy"),
             ("src/components/update_manager/git_deploy/repo.rs", "git_deploy"),
             ("src/confighelper/source.rs", "confighelper"),

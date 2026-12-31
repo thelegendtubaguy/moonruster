@@ -68,8 +68,13 @@ flate2 = "1"
 
 [features]
 default = []
+# [update_manager]: git, pip, apt and web client updates, run as root through
+# sudo or PackageKit. Off, the section is refused as an unknown component
+update-manager = []
+# [analysis]: downloads the klipper_estimator program and runs it
+analysis = []
 # Python components (docs/PLUGINS.md): needs a dynamically linked glibc build
-plugins = []
+plugins = ["update-manager", "analysis"]
 
 [profile.release]
 # small binaries for printer hosts with little storage

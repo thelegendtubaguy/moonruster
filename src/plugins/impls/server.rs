@@ -327,7 +327,7 @@ pub fn register(r: &mut Registry) {
     // load_component(config) of each built-in component's module, as
     // Moonraker's load_component calls it (for a built-in a component loads:
     // `server.load_component(config, "spoolman", None)`)
-    for name in crate::components::COMPONENT_NAMES {
+    for name in crate::components::COMPONENT_NAMES.iter().copied() {
         for qual in [format!("moonraker.components.{}.load_component", name), format!("moonraker.components.{}.{}.load_component", name, name)] {
             if crate::plugins::mirror_ids::IDS.contains(&qual.as_str()) {
                 r.method(Box::leak(qual.into_boxed_str()), |a| {

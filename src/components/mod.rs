@@ -1,6 +1,7 @@
 // Component registry: maps component names to constructors (the python
 // implementation imports moonraker.components.<name> dynamically)
 
+#[cfg(feature = "analysis")]
 pub mod analysis;
 pub mod announcements;
 pub mod application;
@@ -33,6 +34,7 @@ pub mod simplyprint;
 pub mod spoolman;
 pub mod td1;
 pub mod template;
+#[cfg(feature = "update-manager")]
 pub mod update_manager;
 pub mod webcam;
 pub mod wled;
@@ -46,16 +48,17 @@ use std::rc::Rc;
 
 // Each built-in component's registered name, for server().get::<T>()
 macro_rules! named {
-    ($($name:literal => $ty:ty,)*) => {
-        $(impl crate::server::Named for $ty {
+    ($($(#[$cfg:meta])* $name:literal => $ty:ty,)*) => {
+        $($(#[$cfg])* impl crate::server::Named for $ty {
             const NAME: &'static str = $name;
         })*
         #[cfg(test)]
-        const NAMED: &[&str] = &[$($name),*];
+        const NAMED: &[&str] = &[$($(#[$cfg])* $name),*];
     };
 }
 
 named! {
+    #[cfg(feature = "analysis")]
     "analysis" => analysis::GcodeAnalysis,
     "announcements" => announcements::Announcements,
     "application" => application::MoonrakerApp,
@@ -88,6 +91,7 @@ named! {
     "spoolman" => spoolman::SpoolManager,
     "td1" => td1::Td1,
     "template" => template::TemplateFactory,
+    #[cfg(feature = "update-manager")]
     "update_manager" => update_manager::UpdateManager,
     "webcam" => webcam::WebcamManager,
     "websockets" => websockets::WebsocketManager,
@@ -102,7 +106,7 @@ fn wrap<T: crate::server::Component + 'static>(c: Rc<T>) -> Loaded {
 }
 
 /// Names of the available components (the modules in moonraker.components)
-pub const COMPONENT_NAMES: [&str; 37] = ["application", "websockets", "klippy_connection", "klippy_apis", "database", "template", "secrets", "authorization", "file_manager", "machine", "data_store", "shell_command", "proc_stats", "job_state", "job_queue", "history", "http_client", "announcements", "webcam", "extensions", "dbus_manager", "ldap", "octoprint_compat", "mqtt", "sensor", "spoolman", "update_manager", "gpio", "button", "power", "notifier", "zeroconf", "wled", "paneldue", "analysis", "td1", "simplyprint"];
+pub const COMPONENT_NAMES: &[&str] = &["application", "websockets", "klippy_connection", "klippy_apis", "database", "template", "secrets", "authorization", "file_manager", "machine", "data_store", "shell_command", "proc_stats", "job_state", "job_queue", "history", "http_client", "announcements", "webcam", "extensions", "dbus_manager", "ldap", "octoprint_compat", "mqtt", "sensor", "spoolman", #[cfg(feature = "update-manager")] "update_manager", "gpio", "button", "power", "notifier", "zeroconf", "wled", "paneldue", #[cfg(feature = "analysis")] "analysis", "td1", "simplyprint"];
 
 /// Returns Ok(None) when no component with the given name exists
 pub fn load_component(_server: &Rc<Server>, config: &ConfigHelper, name: &str) -> Result<Option<Loaded>, ConfigError> {
@@ -137,6 +141,7 @@ pub fn load_component(_server: &Rc<Server>, config: &ConfigHelper, name: &str) -
         "mqtt" => wrap(mqtt::load_component(config)?),
         "sensor" => wrap(sensor::load_component(config)?),
         "spoolman" => wrap(spoolman::load_component(config)?),
+        #[cfg(feature = "update-manager")]
         "update_manager" => wrap(update_manager::load_component(config)?),
         "gpio" => wrap(gpio::load_component(config)),
         "button" => wrap(button::load_component(config)?),
@@ -145,6 +150,7 @@ pub fn load_component(_server: &Rc<Server>, config: &ConfigHelper, name: &str) -
         "zeroconf" => wrap(zeroconf::load_component(config)?),
         "wled" => wrap(wled::load_component(config)?),
         "paneldue" => wrap(paneldue::load_component(config)?),
+        #[cfg(feature = "analysis")]
         "analysis" => wrap(analysis::load_component(config)?),
         "td1" => wrap(td1::load_component(config)?),
         "simplyprint" => wrap(simplyprint::load_component(config)?),
@@ -163,5 +169,14 @@ mod tests {
         named.sort_unstable();
         names.sort_unstable();
         assert_eq!(named, names);
+    }
+
+    // a build for a printer can't update itself or the system, nor fetch programs to run
+    #[test]
+    fn updaters_are_left_out() {
+        assert_eq!(super::COMPONENT_NAMES.contains(&"update_manager"), cfg!(feature = "update-manager"));
+        assert_eq!(super::COMPONENT_NAMES.contains(&"analysis"), cfg!(feature = "analysis"));
+        let default_build = include_str!("../../Cargo.toml").lines().any(|l| l == "default = []");
+        assert!(default_build, "the default build has no optional components");
     }
 }
