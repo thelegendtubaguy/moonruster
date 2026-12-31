@@ -1,0 +1,34 @@
+# Builds and tests every push. It publishes nothing: whoever ships the program builds it with
+# tools/container.sh and checks its hash.
+name: check
+
+on:
+  push:
+    branches: [qidi]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      MOONRUSTER_CACHE: /tmp/moonruster-cache
+      MOONRUSTER_JOBS: 4
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Fetch the locked crates
+        run: tools/container.sh fetch
+      - name: Test, without a network
+        run: tools/container.sh test
+      - name: Build the arm64 program, without a network
+        run: tools/container.sh build
