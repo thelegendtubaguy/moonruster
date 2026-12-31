@@ -67,3 +67,61 @@ fn an_error_keeps_its_text() {
     assert_eq!((r.status, &r.json()["error"]["message"]), (400, &json!(error)));
     assert_eq!(srv.get("/server/info").status, 200);
 }
+
+/// An agent that answers every request with its own name and the method
+fn agent(srv: &Server, name: &str, url: &str, methods: &[&str]) -> std::thread::JoinHandle<WebSocket> {
+    let mut ws = srv.websocket();
+    let who = json!({"client_name": name, "version": "1", "type": "agent", "url": url});
+    assert!(call(&mut ws, "server.connection.identify", who)["result"]["connection_id"].is_i64());
+    for method in methods {
+        assert_eq!(call(&mut ws, "connection.register_remote_method", json!({"method_name": method}))["result"], "ok");
+    }
+    let name = name.to_string();
+    std::thread::spawn(move || {
+        while let Ok(message) = ws.read() {
+            let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap_or_default();
+            if let (Some(id), Some(method)) = (request["id"].as_i64(), request["method"].as_str()) {
+                let answer = json!({"jsonrpc": "2.0", "id": id, "result": [name, method]});
+                ws.send(answer.to_string().into()).unwrap();
+            }
+        }
+        ws
+    })
+}
+
+#[test]
+fn qidis_clients_ask_the_agent_for_its_files() {
+    let srv = Server::start("");
+    let list = "/api/qidiclient/files/list";
+    assert_eq!(srv.get(list).status, 404);
+    let _first = agent(&srv, "other", "x", &["a_method"]);
+    assert_eq!(srv.get(list).result(), json!(["other", "qidiclient.files.list"]));
+    let _second = agent(&srv, "third", "x", &[]);
+    assert_eq!(srv.get(list).status, 400);
+    let _screen = agent(&srv, "QD_PLUS5", "local", &[]);
+    assert_eq!(srv.get(list).result(), json!(["QD_PLUS5", "qidiclient.files.list"]));
+    assert_eq!(srv.get("/api/qidiclient/files/stats?agent=third").result(), json!(["third", "qidiclient.files.stats"]));
+    // one that comes back while its lost connection is still there has its name and methods again
+    let _again = agent(&srv, "other", "y", &["a_method"]);
+    let agents = srv.get("/server/extensions/list").result()["agents"].clone();
+    let urls: Vec<_> = agents.as_array().unwrap().iter().filter(|a| a["name"] == "other").map(|a| a["url"].clone()).collect();
+    assert_eq!(urls, [json!("y")]);
+}
+
+#[test]
+fn an_agents_event_reaches_every_client() {
+    let srv = Server::start("");
+    let mut ui = srv.websocket();
+    let mut ws = srv.websocket();
+    let refused = call(&mut ws, "printer.connection.send_event_to_all", json!({"event": "e"}));
+    assert_eq!(refused["error"]["code"], 400);
+    call(&mut ws, "server.connection.identify", json!({"client_name": "a", "version": "1", "type": "agent", "url": "x"}));
+    assert_eq!(call(&mut ws, "printer.connection.send_event_to_all", json!({"event": "vo_error", "data": {"code": 1}}))["result"], "ok");
+    loop {
+        let note: Value = serde_json::from_str(ui.read().unwrap().to_text().unwrap()).unwrap();
+        if note["method"] == "notify_agent_event" && note["params"][0]["event"] != "connected" {
+            assert_eq!(note["params"][0], json!({"event": "vo_error", "data": {"code": 1}}));
+            break;
+        }
+    }
+}

@@ -58,7 +58,38 @@ impl ExtensionManager {
         ext_endpoint!(srv, ext, "/connection/send_event", RequestType::POST, handle_agent_event, TransportType::WEBSOCKET);
         ext_endpoint!(srv, ext, "/server/extensions/list", RequestType::GET, handle_list_extensions, TransportType::all());
         ext_endpoint!(srv, ext, "/server/extensions/request", RequestType::POST, handle_call_agent, TransportType::all());
+        ext_endpoint!(srv, ext, "/printer/connection/send_event_to_all", RequestType::POST, handle_event_to_all, TransportType::WEBSOCKET);
+        // what QIDI's clients ask of its touchscreen app, and vo-qidi-agent answers
+        for method in ["files.list", "files.stats", "config.offical_filament_list"] {
+            let e = ext.clone();
+            let ask = callback(move |req: WebRequest| {
+                let e = e.clone();
+                async move {
+                    let agent = e.qidi_agent(req.get_str_opt("agent"))?;
+                    agent.call_method_with_response(&format!("qidiclient.{}", method), None).await
+                }
+            });
+            srv.register_endpoint(&format!("/api/qidiclient/{}", method.replace('.', "/")), RequestType::GET, ask)?;
+        }
         Ok(ext)
+    }
+
+    /// The agent named, or the only one. Of several, QIDI's touchscreen app
+    fn qidi_agent(&self, name: Option<String>) -> Result<Rc<RemoteConnection>, ServerError> {
+        let agents = self.agents.borrow();
+        if let Some(name) = name {
+            return agents.get(&name).cloned().ok_or_else(|| ServerError::bad(format!("Agent {} not connected", name)));
+        }
+        let is_touchscreen = |agent: &&Rc<RemoteConnection>| {
+            let data = agent.client_data();
+            let named = data.get("name").is_some_and(|n| n.starts_with("QD_") || n == "S5");
+            named && data.get("url").is_some_and(|url| url == "local")
+        };
+        match agents.len() {
+            0 => Err(ServerError::new("No qidiclient agent connected", 404)),
+            1 => Ok(agents[0].clone()),
+            _ => agents.values().find(is_touchscreen).cloned().ok_or_else(|| ServerError::bad("Multiple agents connected, specify 'agent' parameter")),
+        }
     }
 
     pub fn register_agent(&self, conn: &Rc<RemoteConnection>) -> Result<(), ServerError> {
@@ -68,44 +99,60 @@ impl ExtensionManager {
         if ctype != "agent" {
             return Err(ServerError::bad(format!("Cannot register client type '{}' as an agent", ctype)));
         }
-        if self.agents.borrow().contains_key(&name) {
-            return Err(ServerError::bad(format!("Agent '{}' already registered and connected'", name)));
+        // an agent that comes back may be here before its lost connection has ended
+        let earlier = self.agents.borrow_mut().insert(name.clone(), conn.clone());
+        if let Some(earlier) = earlier {
+            self.unregister_methods(&earlier);
+            log::info!("Agent '{}' replaces the one that is connected", name);
         }
-        self.agents.borrow_mut().insert(name.clone(), conn.clone());
         let evt = json!({"agent": name, "event": "connected", "data": conn.client_data_value()});
         conn.send_notification("agent_event", vec![evt]);
         Ok(())
     }
 
+    fn unregister_methods(&self, conn: &Rc<RemoteConnection>) {
+        let methods = self.agent_methods.borrow_mut().remove(&conn.uid()).unwrap_or_default();
+        methods.iter().for_each(|m| server().klippy().unregister_method(m));
+    }
+
     pub fn remove_agent(&self, conn: &Rc<RemoteConnection>) {
         let name = conn.client_data().get("name").cloned().unwrap_or_default();
-        if self.agents.borrow().contains_key(&name) {
-            let kc = server().klippy();
-            let methods = self.agent_methods.borrow_mut().remove(&conn.uid()).unwrap_or_default();
-            for m in methods {
-                kc.unregister_method(&m);
-            }
+        self.unregister_methods(conn);
+        let is_registered = self.agents.borrow().get(&name).is_some_and(|agent| Rc::ptr_eq(agent, conn));
+        if is_registered {
             self.agents.borrow_mut().shift_remove(&name);
             conn.send_notification("agent_event", vec![json!({"agent": name, "event": "disconnected"})]);
         }
     }
 
-    async fn handle_agent_event(self: Rc<Self>, req: WebRequest) -> ApiResult {
+    /// The connection of the agent that sends an event, and the event
+    fn event_of(req: &WebRequest) -> Result<(Rc<RemoteConnection>, Value), ServerError> {
         let conn = req.get_client_connection().ok_or_else(|| ServerError::bad("No connection detected"))?;
-        let data = conn.client_data();
-        if data.get("type").map(|s| s.as_str()) != Some("agent") {
+        if conn.client_data().get("type").map(|s| s.as_str()) != Some("agent") {
             return Err(ServerError::bad("Only connections of the 'agent' type can send events"));
         }
-        let name = data.get("name").cloned().unwrap_or_default();
-        let evt_name = req.get_str("event")?;
-        if evt_name == "connected" || evt_name == "disconnected" {
-            return Err(ServerError::bad(format!("Event '{}' is reserved", evt_name)));
+        let name = req.get_str("event")?;
+        if name == "connected" || name == "disconnected" {
+            return Err(ServerError::bad(format!("Event '{}' is reserved", name)));
         }
-        let mut evt = json!({"agent": name, "event": evt_name});
+        let mut event = json!({"event": name});
         if let Some(d) = req.get_opt("data").filter(|d| !d.is_null()) {
-            evt["data"] = d;
+            event["data"] = d;
         }
-        conn.send_notification("agent_event", vec![evt]);
+        Ok((conn, event))
+    }
+
+    async fn handle_agent_event(self: Rc<Self>, req: WebRequest) -> ApiResult {
+        let (conn, mut event) = Self::event_of(&req)?;
+        event["agent"] = json!(conn.client_data().get("name").cloned().unwrap_or_default());
+        conn.send_notification("agent_event", vec![event]);
+        Ok(json!("ok"))
+    }
+
+    /// An event as if the printer sent it, with no name that says who it is from
+    async fn handle_event_to_all(self: Rc<Self>, req: WebRequest) -> ApiResult {
+        let (conn, event) = Self::event_of(&req)?;
+        conn.send_notification("agent_event", vec![event]);
         Ok(json!("ok"))
     }
 
