@@ -10,7 +10,10 @@ use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
+
+/// Moonraker's UNIX_BUFFER_LIMIT
+const MAX_MESSAGE: usize = 20 * 1024 * 1024;
 
 pub struct ExtensionManager {
     agents: RefCell<IndexMap<String, Rc<RemoteConnection>>>,
@@ -185,8 +188,8 @@ async fn unix_client(stream: tokio::net::UnixStream) {
     let cr = close_reason.clone();
     let writer = spawn(async move {
         while let Some(msg) = rx.recv().await {
-            match msg {
-                OutMsg::Text(t) => {
+            match c2.taken(msg) {
+                OutMsg::Text(t) | OutMsg::Reply(t) => {
                     let mut data = Vec::with_capacity(t.len() + 1);
                     data.extend_from_slice(t.as_bytes());
                     data.push(0x03);
@@ -208,19 +211,10 @@ async fn unix_client(stream: tokio::net::UnixStream) {
     let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, read_half);
     let writer_abort = writer.abort_handle();
     let read_fut = async {
-        loop {
-            let mut buf = Vec::new();
-            match reader.read_until(0x03, &mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    if buf.last() != Some(&0x03) {
-                        break;
-                    }
-                    buf.pop();
-                    let c = conn.clone();
-                    spawn(c.process_message(buf));
-                }
-            }
+        let mut buf = Vec::new();
+        // a message over the limit ends the connection
+        while let Ok(Some(())) = crate::utils::read_message(&mut reader, &mut buf, MAX_MESSAGE).await {
+            spawn(conn.clone().process_message(std::mem::take(&mut buf)));
         }
         log::debug!("Unix Socket Disconnection From _read_messages()");
     };
@@ -228,6 +222,7 @@ async fn unix_client(stream: tokio::net::UnixStream) {
     let mut writer = writer;
     tokio::select! {
         _ = read_fut => {}
+        _ = conn.wait_dropped() => {}
         _ = &mut writer => {}
     }
     writer_abort.abort();

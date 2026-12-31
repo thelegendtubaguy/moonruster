@@ -368,3 +368,55 @@ pub use crate::pycompat::re::compile as regex;
 /// The wait after a failed accept. Out of file descriptors it fails again at
 /// once, for as long as none is closed
 pub const ACCEPT_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Reads one message ending in 0x03 into buf, without the end. None at the end
+/// of the stream, InvalidData for a message over the limit, which is read past
+pub async fn read_message<R>(reader: &mut R, buf: &mut Vec<u8>, limit: usize) -> std::io::Result<Option<()>>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+    buf.clear();
+    let mut too_long = false;
+    loop {
+        let data = reader.fill_buf().await?;
+        if data.is_empty() {
+            return Ok(None);
+        }
+        let end = data.iter().position(|b| *b == 0x03);
+        let part = &data[..end.unwrap_or(data.len())];
+        too_long |= buf.len() + part.len() > limit;
+        match too_long {
+            false => buf.extend_from_slice(part),
+            true => *buf = Vec::new(),
+        }
+        let used = part.len() + usize::from(end.is_some());
+        reader.consume(used);
+        if end.is_some() {
+            return match too_long {
+                false => Ok(Some(())),
+                true => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "message exceeds buffer limit")),
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod read_message_tests {
+    #[test]
+    fn messages_and_limit() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            let mut r = tokio::io::BufReader::with_capacity(4, &b"abcdef\x03\x030123456789012\x03last\x03cut"[..]);
+            let mut buf = Vec::new();
+            assert!(super::read_message(&mut r, &mut buf, 10).await.unwrap().is_some());
+            assert_eq!(buf, b"abcdef");
+            assert!(super::read_message(&mut r, &mut buf, 10).await.unwrap().is_some());
+            assert!(buf.is_empty());
+            assert_eq!(super::read_message(&mut r, &mut buf, 10).await.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+            assert!(super::read_message(&mut r, &mut buf, 10).await.unwrap().is_some());
+            assert_eq!(buf, b"last");
+            assert!(super::read_message(&mut r, &mut buf, 10).await.unwrap().is_none());
+        });
+    }
+}

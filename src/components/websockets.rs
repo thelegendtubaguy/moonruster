@@ -46,6 +46,8 @@ pub fn next_uid() -> u64 {
 pub enum OutMsg {
     /// shared, not copied, when one message goes to many clients
     Text(Utf8Bytes),
+    /// the answer to a request of the client's
+    Reply(Utf8Bytes),
     Close(u16, String),
 }
 
@@ -56,11 +58,20 @@ pub enum ConnKind {
     Bridge,
 }
 
+/// Updates that may wait for a client. One that falls this far behind isn't
+/// reading: it is dropped, and gets a fresh start when it connects again
+const MAX_WAITING_UPDATES: usize = 4 * 1024 * 1024;
+/// The same for the answers a client asked for, a few long listings
+const MAX_WAITING_REPLIES: usize = 32 * 1024 * 1024;
+
 /// BaseRemoteConnection: shared by websockets and unix socket connections
 pub struct RemoteConnection {
     uid: u64,
     pub kind: ConnKind,
     sender: mpsc::UnboundedSender<OutMsg>,
+    waiting_updates: Cell<usize>,
+    waiting_replies: Cell<usize>,
+    dropped: tokio::sync::Notify,
     pub is_closed: Cell<bool>,
     client_data: RefCell<IndexMap<String, String>>,
     identified: Cell<bool>,
@@ -88,6 +99,9 @@ impl RemoteConnection {
             uid: next_uid(),
             kind,
             sender,
+            waiting_updates: Cell::new(0),
+            waiting_replies: Cell::new(0),
+            dropped: tokio::sync::Notify::new(),
             is_closed: Cell::new(false),
             client_data: RefCell::new(cd),
             identified: Cell::new(false),
@@ -153,10 +167,52 @@ impl RemoteConnection {
     }
 
     pub fn queue_message_str(&self, msg: impl Into<Utf8Bytes>) {
-        if self.is_closed.get() {
-            return;
+        let msg = msg.into();
+        if self.may_wait(&self.waiting_updates, msg.len(), MAX_WAITING_UPDATES) {
+            let _ = self.sender.send(OutMsg::Text(msg));
         }
-        let _ = self.sender.send(OutMsg::Text(msg.into()));
+    }
+
+    fn queue_reply(&self, msg: String) {
+        if self.may_wait(&self.waiting_replies, msg.len(), MAX_WAITING_REPLIES) {
+            let _ = self.sender.send(OutMsg::Reply(msg.into()));
+        }
+    }
+
+    /// Counts a message in, unless the client is gone or too far behind,
+    /// which drops it. What waits already counts, so any one message is sent
+    fn may_wait(&self, waiting: &Cell<usize>, len: usize, max: usize) -> bool {
+        if self.is_closed.get() {
+            return false;
+        }
+        if waiting.get() > max {
+            log::info!("Client {} is not reading, {} bytes wait for it. Dropping it", self.uid, waiting.get());
+            self.drop_client();
+            return false;
+        }
+        waiting.set(waiting.get() + len);
+        true
+    }
+
+    /// The message a writer took from the queue, counted out
+    pub fn taken(&self, msg: OutMsg) -> OutMsg {
+        match &msg {
+            OutMsg::Text(t) => self.waiting_updates.set(self.waiting_updates.get().saturating_sub(t.len())),
+            OutMsg::Reply(t) => self.waiting_replies.set(self.waiting_replies.get().saturating_sub(t.len())),
+            OutMsg::Close(..) => {}
+        }
+        msg
+    }
+
+    /// Ends the connection without a word to a client that wouldn't hear it
+    pub fn drop_client(&self) {
+        self.is_closed.set(true);
+        self.dropped.notify_one();
+    }
+
+    /// Completes when drop_client was called
+    pub async fn wait_dropped(&self) {
+        self.dropped.notified().await
     }
 
     pub fn queue_message(&self, msg: &Value) {
@@ -288,7 +344,7 @@ impl RemoteConnection {
         let rpc = server().app().json_rpc.clone();
         let transport: Rc<dyn ApiTransport> = self.clone();
         if let Some(resp) = rpc.dispatch(&message, transport).await {
-            self.queue_message_str(resp);
+            self.queue_reply(resp);
         }
     }
 }
@@ -677,6 +733,9 @@ pub async fn serve_websocket(
     // (writer_loop sends the large ones in fragments)
     let cfg = hyper_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .read_buffer_size(WS_READ_BUFFER)
+        // tornado's websocket_max_message_size
+        .max_message_size(Some(WS_MAX_MESSAGE))
+        .max_frame_size(Some(WS_MAX_MESSAGE))
         .write_buffer_size(0);
     let (response, websocket) = match hyper_tungstenite::upgrade(&mut req, Some(cfg)) {
         Ok(r) => r,
@@ -716,7 +775,12 @@ type WsStream = hyper_tungstenite::WebSocketStream<hyper_util::rt::TokioIo<hyper
 
 const PING_INTERVAL: f64 = 10.0;
 const PING_TIMEOUT: f64 = 30.0;
+/// A client that takes nothing for this long is gone
+const SEND_TIMEOUT: f64 = 30.0;
+/// The writer's last words to a client that is leaving
+const CLOSE_TIMEOUT: f64 = 5.0;
 const WS_READ_BUFFER: usize = 8 * 1024;
+const WS_MAX_MESSAGE: usize = 10 * 1024 * 1024;
 /// Text messages larger than this go out as fragments of at most this size
 /// (RFC 6455 5.4; clients receive one message): tungstenite's write buffer
 /// keeps the capacity of the largest frame it wrote for the connection's
@@ -745,56 +809,89 @@ fn text_frames(text: &str) -> Vec<Frame> {
     }
 }
 
-async fn writer_loop(
-    mut sink: futures::stream::SplitSink<WsStream, Message>,
-    mut rx: mpsc::UnboundedReceiver<OutMsg>,
-    conn: Rc<RemoteConnection>,
-) {
+type WsSink = futures::stream::SplitSink<WsStream, Message>;
+
+/// Sends a message, or says that the client is gone
+async fn send(sink: &mut WsSink, msg: Message) -> bool {
+    let limit = std::time::Duration::from_secs_f64(SEND_TIMEOUT);
+    matches!(tokio::time::timeout(limit, sink.send(msg)).await, Ok(Ok(())))
+}
+
+async fn send_text(sink: &mut WsSink, text: Utf8Bytes) -> bool {
+    if text.len() <= WS_FRAGMENT {
+        return send(sink, Message::Text(text)).await;
+    }
+    for frame in text_frames(text.as_str()) {
+        if !send(sink, Message::Frame(frame)).await {
+            return false;
+        }
+    }
+    true
+}
+
+async fn writer_loop(mut sink: WsSink, mut rx: mpsc::UnboundedReceiver<OutMsg>, conn: Rc<RemoteConnection>) {
     let mut ping = tokio::time::interval(std::time::Duration::from_secs_f64(PING_INTERVAL));
     ping.tick().await;
+    // when the ping that has no answer yet went out. A long message holds up
+    // pings, so the time since the last answer alone says nothing
+    let mut pinged: Option<f64> = None;
     loop {
         tokio::select! {
             msg = rx.recv() => {
-                match msg {
+                match msg.map(|m| conn.taken(m)) {
                     None => break,
-                    Some(OutMsg::Text(t)) => {
-                        let sent = if t.len() <= WS_FRAGMENT {
-                            sink.send(Message::Text(t)).await
-                        } else {
-                            let mut res = Ok(());
-                            for frame in text_frames(t.as_str()) {
-                                res = sink.send(Message::Frame(frame)).await;
-                                if res.is_err() {
-                                    break;
-                                }
-                            }
-                            res
-                        };
-                        if sent.is_err() {
-                            conn.is_closed.set(true);
+                    Some(OutMsg::Text(t) | OutMsg::Reply(t)) => {
+                        if !send_text(&mut sink, t).await {
                             log::info!("Websocket closed while writing: {}", conn.uid());
                             break;
                         }
                     }
                     Some(OutMsg::Close(code, reason)) => {
                         let frame = CloseFrame { code: CloseCode::from(code), reason: reason.into() };
-                        let _ = sink.send(Message::Close(Some(frame))).await;
-                        let _ = sink.close().await;
-                        break;
+                        let _ = send(&mut sink, Message::Close(Some(frame))).await;
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs_f64(CLOSE_TIMEOUT), sink.close()).await;
+                        // the client answers with its own close
+                        return;
                     }
                 }
             }
             _ = ping.tick() => {
                 let now = crate::utils::monotonic();
-                if now - conn.last_pong_time.get() > PING_TIMEOUT + PING_INTERVAL {
-                    let _ = sink.close().await;
-                    break;
-                }
-                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
-                    break;
+                match pinged {
+                    Some(t) if conn.last_pong_time.get() < t => {
+                        if now - t > PING_TIMEOUT {
+                            break;
+                        }
+                    }
+                    _ => {
+                        pinged = Some(now);
+                        if !send(&mut sink, Message::Ping(Vec::new().into())).await {
+                            break;
+                        }
+                    }
                 }
             }
         }
+    }
+    conn.drop_client();
+}
+
+/// The client's next message, none once it left or was dropped
+async fn next_message(
+    stream: &mut futures::stream::SplitStream<WsStream>,
+    conn: &RemoteConnection,
+) -> Option<Result<Message, hyper_tungstenite::tungstenite::Error>> {
+    tokio::select! {
+        msg = stream.next() => msg,
+        _ = conn.wait_dropped() => None,
+    }
+}
+
+/// Lets the writer finish, for a short while, and ends it
+async fn end_writer(conn: &RemoteConnection, mut writer: tokio::task::JoinHandle<()>) {
+    let _ = conn.sender.send(OutMsg::Close(1000, String::new()));
+    if tokio::time::timeout(std::time::Duration::from_secs_f64(CLOSE_TIMEOUT), &mut writer).await.is_err() {
+        writer.abort();
     }
 }
 
@@ -813,7 +910,7 @@ async fn run_websocket(conn: Rc<RemoteConnection>, ws: WsStream, rx: mpsc::Unbou
     wsm.add_client(conn.clone());
     let (sink, mut stream) = ws.split();
     let writer = spawn(writer_loop(sink, rx, conn.clone()));
-    while let Some(msg) = stream.next().await {
+    while let Some(msg) = next_message(&mut stream, &conn).await {
         match msg {
             Ok(Message::Text(t)) => {
                 let c = conn.clone();
@@ -855,8 +952,7 @@ async fn run_websocket(conn: Rc<RemoteConnection>, ws: WsStream, rx: mpsc::Unbou
         }
     }
     wsm.remove_client(&conn);
-    let _ = conn.sender.send(OutMsg::Close(1000, String::new()));
-    let _ = writer.await;
+    end_writer(&conn, writer).await;
 }
 
 async fn run_bridge(
@@ -908,7 +1004,7 @@ async fn run_bridge(
             c2.close_socket(1001, "Klippy Disconnected");
         }
     });
-    while let Some(msg) = stream.next().await {
+    while let Some(msg) = next_message(&mut stream, &conn).await {
         let data: Vec<u8> = match msg {
             Ok(Message::Text(t)) => t.as_bytes().to_vec(),
             Ok(Message::Binary(b)) => b.to_vec(),
@@ -949,8 +1045,7 @@ async fn run_bridge(
         pong_elapsed
     );
     wsm.remove_bridge_connection(&conn);
-    let _ = conn.sender.send(OutMsg::Close(1000, String::new()));
-    let _ = writer.await;
+    end_writer(&conn, writer).await;
 }
 
 pub fn load_component(config: &ConfigHelper) -> Rc<WebsocketManager> {

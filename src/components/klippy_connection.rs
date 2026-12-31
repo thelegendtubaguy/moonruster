@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 
 pub const RESERVED_ENDPOINTS: [&str; 3] = ["list_endpoints", "gcode/subscribe_output", "register_remote_method"];
@@ -527,18 +527,10 @@ impl KlippyConnection {
             } else {
                 buf.clear();
             }
-            match reader.read_until(0x03, &mut buf).await {
-                Ok(0) => break,
-                Ok(_) => {
-                    if buf.last() != Some(&0x03) {
-                        // EOF without terminator (IncompleteReadError)
-                        break;
-                    }
-                    if buf.len() > UNIX_BUFFER_LIMIT {
-                        log::error!("Klippy Stream Read Error: message exceeds buffer limit");
-                        continue;
-                    }
-                    buf.pop();
+            match crate::utils::read_message(&mut reader, &mut buf, UNIX_BUFFER_LIMIT).await {
+                Ok(None) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => log::error!("Klippy Stream Read Error: {}", e),
+                Ok(Some(())) => {
                     match serde_json::from_slice::<Value>(&buf) {
                         Ok(cmd) => {
                             crate::server::contained_call(|| self.process_command(cmd));
