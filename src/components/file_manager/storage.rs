@@ -322,7 +322,14 @@ impl MetadataStorage {
         }
         self.busy.set(true);
         if let Some(me) = self.me.borrow().upgrade() {
-            spawn(async move { me.process_metadata_update().await });
+            spawn(async move {
+                if crate::server::contained(me.clone().process_metadata_update()).await.is_none() {
+                    // whoever waits for a file's metadata goes on without
+                    let pending = std::mem::take(&mut *me.pending_requests.borrow_mut());
+                    pending.values().for_each(|(_, evt)| evt.set());
+                    me.busy.set(false);
+                }
+            });
         }
         evt
     }

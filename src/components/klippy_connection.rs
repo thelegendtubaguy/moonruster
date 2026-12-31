@@ -377,7 +377,13 @@ impl KlippyConnection {
         self.connecting.set(true);
         let kc = self.clone();
         let handle = spawn(async move {
-            kc.do_connect().await;
+            // a panic leaves half a connection, which would never be made again
+            while crate::server::contained(kc.do_connect()).await.is_none() && server().is_running() {
+                kc.klippy_initializing.set(false);
+                *kc.writer_tx.borrow_mut() = None;
+                kc.connected.set(false);
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
             kc.connecting.set(false);
             notify.notify_waiters();
         });
@@ -534,7 +540,9 @@ impl KlippyConnection {
                     }
                     buf.pop();
                     match serde_json::from_slice::<Value>(&buf) {
-                        Ok(cmd) => self.process_command(cmd),
+                        Ok(cmd) => {
+                            crate::server::contained_call(|| self.process_command(cmd));
+                        }
                         Err(e) => log::error!(
                             "Error processing Klippy Host Response: {}\n{}",
                             String::from_utf8_lossy(&buf),

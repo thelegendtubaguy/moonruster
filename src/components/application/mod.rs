@@ -439,7 +439,20 @@ impl MoonrakerApp {
         let app = self.clone();
         let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
             let app = app.clone();
-            async move { Ok::<_, std::convert::Infallible>(app.handle_request(req, peer, protocol).await) }
+            async move {
+                // a task of its own: a request whose client leaves is still
+                // finished, and a panic in it is answered
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                spawn(async move {
+                    let _ = tx.send(app.handle_request(req, peer, protocol).await);
+                });
+                let failed = |_| {
+                    let mut r = Response::new(empty_body());
+                    *r.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                    r
+                };
+                Ok::<_, std::convert::Infallible>(rx.await.unwrap_or_else(failed))
+            }
         });
         let conn = hyper::server::conn::http1::Builder::new()
             .title_case_headers(true)

@@ -270,7 +270,9 @@ impl Observer {
             loop {
                 let next = obs.inotify.as_ref().unwrap().pending_coroutines.borrow_mut().pop_front();
                 match next {
-                    Some(c) => c.await,
+                    Some(c) => {
+                        crate::server::contained(c).await;
+                    }
                     None => break,
                 }
             }
@@ -370,7 +372,7 @@ pub(super) async fn inotify_reader(fd: i32, obs: Weak<Observer>) {
             None => return,
         };
         for (wd, mask, cookie, name) in events {
-            o.handle_event(wd, mask, cookie, &name);
+            crate::server::contained_call(|| o.handle_event(wd, mask, cookie, &name));
         }
     }
 }

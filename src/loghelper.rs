@@ -234,7 +234,8 @@ fn py_module(file: &str) -> Option<&str> {
 /// and Python components' (their file, function and line, as Moonraker's
 /// handler writes them)
 pub fn emit(level: log::Level, file: &str, func: &str, line: u32, msg: &str) {
-    println!("[{}:{}()] - {}", file, func, msg);
+    // println! panics when the other end is gone, such as a restarted journal
+    let _ = writeln!(std::io::stdout(), "[{}:{}()] - {}", file, func, msg);
     let mut guard = match STATE.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
@@ -265,7 +266,16 @@ pub fn init(app_args: &Map<String, Value>) -> Option<String> {
     log::set_max_level(log::LevelFilter::Info);
     let mut app_str = format!("platform: {}\n", platform_str());
     app_str.push_str(&app_args.iter().map(|(k, v)| format!("{}: {}", k, py_val(v))).collect::<Vec<_>>().join("\n"));
-    println!("\nApplication Info:\n{}", app_str);
+    let _ = writeln!(std::io::stdout(), "\nApplication Info:\n{}", app_str);
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        // not from within the logger, which holds this
+        let free = STATE.try_lock().is_ok();
+        if free {
+            log::error!("Panic: {}", info);
+        }
+    }));
     let log_file = app_args.get("log_file").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let structured = app_args.get("structured_logging").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut warning = None;

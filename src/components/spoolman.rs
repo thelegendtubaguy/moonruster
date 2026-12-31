@@ -470,7 +470,7 @@ impl SpoolManager {
         if !body.is_null() && method == "GET" {
             return Err(ServerError::bad("GET requests cannot have a body"));
         }
-        if path.len() < 4 || &path[..4] != "/v1/" {
+        if !path.starts_with("/v1/") {
             return Err(ServerError::bad("Invalid path, must start with the API version, e.g. /v1"));
         }
         let query = query.map(|q| format!("?{}", q)).unwrap_or_default();

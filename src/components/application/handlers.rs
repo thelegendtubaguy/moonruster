@@ -748,7 +748,7 @@ pub(super) fn parse_request_range(range_header: &str) -> Option<(Option<i64>, Op
                 end = None;
             }
         } else {
-            end = Some(e + 1);
+            end = Some(e.saturating_add(1));
         }
     }
     Some((start, end))

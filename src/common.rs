@@ -388,7 +388,9 @@ impl ApiDefinition {
         user: Option<UserInfo>,
     ) -> ApiResult {
         let req = WebRequest::new(&self.endpoint, args, request_type, transport, ip_addr, user);
-        (self.callback)(req).await
+        // whatever a request makes a handler do, its client gets an answer
+        let handled = crate::server::contained(async move { (self.callback)(req).await }).await;
+        handled.unwrap_or_else(|| Err(ServerError::exc("The request failed")))
     }
 
     pub fn create(

@@ -141,6 +141,17 @@ pub fn spawn<F: std::future::Future<Output = ()> + 'static>(fut: F) -> tokio::ta
     tokio::task::spawn_local(fut)
 }
 
+/// One step of a task that has to go on. A panic in it (logged by the panic
+/// hook) ends the step alone, and gives None
+pub async fn contained<F: std::future::Future>(step: F) -> Option<F::Output> {
+    futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(step)).await.ok()
+}
+
+/// contained() for a step that doesn't wait
+pub fn contained_call<T>(step: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).ok()
+}
+
 /// A component's background task, at most one: set by its owner, replaced,
 /// cancelled or taken to be awaited. Dropping the slot leaves the task
 /// running, as dropping a JoinHandle does.
@@ -515,7 +526,8 @@ impl Server {
     async fn initialize_component(self: &Rc<Self>, name: String, comp: Rc<dyn LifecycleDyn>) {
         log::info!("Performing Component Post Init: [{}]", name);
         let c2 = comp.clone();
-        if let Err(e) = comp.init().await {
+        let res = contained(comp.init()).await.unwrap_or_else(|| Err(ServerError::exc("its initialization panicked")));
+        if let Err(e) = res {
             let msg = format!("Component '{}' failed to load with error: {}", name, e);
             match c2.take_traceback() {
                 // logging.warning(warning, exc_info=e): one entry with the traceback

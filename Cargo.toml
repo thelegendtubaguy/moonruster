@@ -81,3 +81,6 @@ plugins = ["update-manager", "analysis"]
 strip = true
 lto = true
 codegen-units = 1
+# a panic ends the request or the task it is in, and the server goes on.
+# "abort" would end the server
+panic = "unwind"
