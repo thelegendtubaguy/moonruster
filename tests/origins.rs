@@ -165,6 +165,6 @@ fn only_what_reads_klipper_answers_a_get() {
     assert_eq!(status(&srv, "POST", "/printer/gcode/script?script=M117", &[]), 200);
     assert_eq!(status(&srv, "GET", "/printer/info", &[]), 200);
     assert_eq!(status(&srv, "GET", "/printer/objects/query?print_stats", &[]), 200);
-    let scripts: Vec<_> = klippy.requests.lock().unwrap().iter().filter(|r| r["method"] == "gcode/script").map(|r| r["params"]["script"].clone()).collect();
-    assert_eq!(scripts, ["M117"]);
+    let scripts = klippy.scripts();
+    assert!(scripts.contains(&"M117".into()) && !scripts.contains(&"M112".into()), "{scripts:?}");
 }

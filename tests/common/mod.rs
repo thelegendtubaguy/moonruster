@@ -346,6 +346,12 @@ impl Klippy {
         Klippy { clients, requests }
     }
 
+    /// The G-code it was sent
+    pub fn scripts(&self) -> Vec<String> {
+        let requests = self.requests.lock().unwrap();
+        requests.iter().filter(|r| r["method"] == "gcode/script").map(|r| r["params"]["script"].as_str().unwrap().to_string()).collect()
+    }
+
     /// Sends a message to the server, as Klipper sends its updates
     pub fn send(&self, msg: &[u8]) -> bool {
         let mut data = msg.to_vec();
@@ -374,7 +380,12 @@ fn serve(s: UnixStream, requests: Arc<Mutex<Vec<Value>>>, answer: &dyn Fn(&str, 
             "info" => json!({"state": "ready", "state_message": "Printer is ready", "software_version": "test", "klipper_path": "/tmp", "python_path": "/tmp/python"}),
             "list_endpoints" => json!({"endpoints": ["info", "gcode/script", "objects/list", "objects/query", "objects/subscribe"]}),
             "objects/list" => json!({"objects": ["webhooks", "virtual_sdcard", "print_stats", "toolhead", "display_status", "pause_resume"]}),
-            "objects/query" | "objects/subscribe" => json!({"eventtime": 1.0, "status": {"webhooks": {"state": "ready", "state_message": "Printer is ready"}}}),
+            "objects/query" | "objects/subscribe" => json!({"eventtime": 1.0, "status": {
+                "webhooks": {"state": "ready", "state_message": "Printer is ready"},
+                "print_stats": {"state": "standby", "filename": "", "total_duration": 0.0, "print_duration": 0.0, "filament_used": 0.0},
+                "virtual_sdcard": {"is_active": false},
+            }}),
+            "gcode/script" => json!("ok"),
             _ => json!({}),
         });
         let mut data = json!({"id": req["id"], "result": result}).to_string().into_bytes();

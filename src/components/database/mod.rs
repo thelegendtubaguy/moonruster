@@ -21,6 +21,7 @@ pub const NAMESPACE_TABLE: &str = "namespace_store";
 pub const REGISTRATION_TABLE: &str = "table_registry";
 
 mod api;
+mod config_table;
 mod encoding;
 mod endpoints;
 mod namespace;
@@ -56,6 +57,7 @@ pub struct MoonrakerDatabase {
     unsafe_shutdowns: i64,
     initialized: Cell<bool>,
     backup_lock: tokio::sync::Mutex<()>,
+    settings: config_table::Settings,
 }
 
 #[async_trait(?Send)]
@@ -66,7 +68,8 @@ impl Component for MoonrakerDatabase {
     async fn component_init(self: Rc<Self>) -> Result<(), ServerError> {
         self.initialized.set(true);
         self.db.start().map_err(|e| ServerError::exc(format!("Unable to start the database thread: {}", e)))?;
-        self.insert_item("database", &json!("unsafe_shutdowns"), json!(self.unsafe_shutdowns + 1)).await
+        self.insert_item("database", &json!("unsafe_shutdowns"), json!(self.unsafe_shutdowns + 1)).await?;
+        self.load_config_items().await
     }
     async fn close(self: Rc<Self>) {
         let count = json!(self.unsafe_shutdowns);
@@ -119,6 +122,7 @@ impl MoonrakerDatabase {
             unsafe_shutdowns: 0,
             initialized: Cell::new(false),
             backup_lock: tokio::sync::Mutex::new(()),
+            settings: config_table::default_settings(),
         });
         db.setup_database().map_err(|e| ConfigHelper::error(e.message))?;
         let stored_iid = db.get_item_sync("moonraker", Some(&json!("instance_id")), Some(Value::Null)).unwrap_or(Value::Null);
@@ -185,6 +189,7 @@ impl MoonrakerDatabase {
         endpoint!(srv, db, "/debug/database/list", RequestType::GET, handle_list_request, true);
         endpoint!(srv, db, "/debug/database/item", RequestType::all(), handle_item_request, true);
         endpoint!(srv, db, "/debug/database/table", RequestType::GET, handle_table_request, true);
+        db.register_config_table()?;
         Ok(db)
     }
 

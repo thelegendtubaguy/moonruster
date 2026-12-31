@@ -590,6 +590,8 @@ pub struct History {
     auxiliary_fields: RefCell<Vec<Rc<HistoryFieldData>>>,
     job_totals: RefCell<Map<String, Value>>,
     aux_totals: RefCell<Vec<Value>>,
+    /// held through a job event, so the end of a print waits for its start to be saved
+    event_lock: tokio::sync::Mutex<()>,
     current_job: RefCell<Option<Rc<PrinterJob>>>,
     current_job_id: Cell<Option<i64>>,
     job_user: RefCell<String>,
@@ -672,6 +674,7 @@ impl History {
             auxiliary_fields: RefCell::new(Vec::new()),
             job_totals: RefCell::new(base_totals()),
             aux_totals: RefCell::new(Vec::new()),
+            event_lock: Default::default(),
             current_job: RefCell::new(None),
             current_job_id: Cell::new(None),
             job_user: RefCell::new("No User".into()),
@@ -718,8 +721,43 @@ impl History {
         hist_endpoint!(srv, h, "/server/history/job", RequestType::GET | RequestType::DELETE, handle_job_request);
         hist_endpoint!(srv, h, "/server/history/list", RequestType::GET, handle_jobs_list);
         hist_endpoint!(srv, h, "/server/history/totals", RequestType::GET, handle_job_totals);
+        hist_endpoint!(srv, h, "/server/history/update/one_job_id", RequestType::POST, handle_job_update);
         hist_endpoint!(srv, h, "/server/history/reset_totals", RequestType::POST, handle_job_total_reset);
         Ok(h)
+    }
+
+    pub fn has_job(&self) -> bool {
+        self.current_job.borrow().is_some()
+    }
+
+    /// QIDI's edit of one field of a past job. Its clients look for an error in the result
+    async fn handle_job_update(self: Rc<Self>, req: WebRequest) -> ApiResult {
+        const FIELDS: [&str; 9] =
+            ["user", "filename", "status", "start_time", "end_time", "print_duration", "total_duration", "filament_used", "instance_id"];
+        let (job_id, field, value) = (req.get_str("job_id")?, req.get_str("update_fields")?, req.get("update_value")?);
+        let refused = match (job_id.as_str(), field.as_str(), &value) {
+            ("", ..) => "job_id is empty!".to_string(),
+            (_, "", _) => "update's fields is empty!".to_string(),
+            (.., Value::Null) => "update's value is empty!".to_string(),
+            (_, f, _) if !FIELDS.contains(&f) => format!("field '{}' is not allowed!", f),
+            _ => String::new(),
+        };
+        if !refused.is_empty() {
+            return Ok(json!({"error": refused}));
+        }
+        let id = Self::parse_uid(&job_id)?;
+        let sql = format!("UPDATE {} SET {} = ? WHERE job_id = ?", HIST_TABLE, field);
+        let params = vec![rusqlite::types::Value::Text(crate::pyfmt::py_str(&value)), rusqlite::types::Value::Integer(id)];
+        server().database().sql_execute(&sql, params).await?;
+        Ok(json!({"result": "success"}))
+    }
+
+    /// Unloads the finished file, as QIDI's does. A print that failed keeps
+    /// its own, for a resume
+    async fn reset_file() {
+        if let Err(e) = server().klippy_apis().run_gcode("SDCARD_RESET_FILE").await {
+            log::error!("SDCARD_RESET_FILE failed: {}", e);
+        }
     }
 
     fn last_stats() -> Map<String, Value> {
@@ -833,6 +871,7 @@ impl History {
         let prev = args.prev.clone();
         let new = args.new.clone();
         self.job_paused.set(ev == JobEvent::Paused);
+        let one_at_a_time = self.event_lock.lock().await;
         match ev {
             JobEvent::Started => {
                 if self.current_job.borrow().is_some() {
@@ -844,6 +883,10 @@ impl History {
             JobEvent::Error => self.finish_job("error", new).await,
             JobEvent::Cancelled | JobEvent::Standby => self.finish_job("cancelled", prev).await,
             _ => {}
+        }
+        drop(one_at_a_time);
+        if matches!(ev, JobEvent::Complete | JobEvent::Cancelled) {
+            Self::reset_file().await;
         }
     }
 

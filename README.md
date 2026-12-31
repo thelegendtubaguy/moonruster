@@ -28,6 +28,12 @@ back to the original.
 | A panic ends the request it is in, and is logged | It could leave a client without an answer, or stop the file manager |
 | One pinned toolchain and container build, checks for every push, no releases | A build can be repeated and compared |
 
+What QIDI added to Moonraker, as its server does it. Differences are in the table too:
+
+| Part | Differs from QIDI's |
+| --- | --- |
+| The settings table, `server.database.config.*`, with the record of a print that a resume after a power loss needs, `printer.print.power_off_print`, and `server.history.update.one_job_id`. Either server can take over the database from the other | A resume without a record is refused. A list stored as a setting reads back as JSON. LAN only mode stays on and the AI detections off, as Valve Oil keeps them |
+
 ## Build and test
 
 ```bash

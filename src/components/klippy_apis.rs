@@ -86,6 +86,9 @@ impl KlippyApi {
             let user = r.get_current_user().cloned();
             a.start_print(&filename, false, user).await
         });
+        gcode_endpoint!(srv, "/printer/print/power_off_print", api, |_a: Rc<KlippyApi>, _r: WebRequest| async move {
+            server().database().resume_after_power_loss().await
+        });
         gcode_endpoint!(srv, "/printer/restart", api, |a: Rc<KlippyApi>, _r: WebRequest| async move { a.do_restart("RESTART", false).await });
         gcode_endpoint!(srv, "/printer/firmware_restart", api, |a: Rc<KlippyApi>, _r: WebRequest| async move {
             a.do_restart("FIRMWARE_RESTART", false).await
