@@ -14,6 +14,8 @@ use std::rc::Rc;
 
 pub const API_VERSION: (i64, i64, i64) = (1, 5, 0);
 pub const SERVER_COMPONENTS: [&str; 3] = ["application", "websockets", "klippy_connection"];
+/// Loaded without a section of its own
+const SPOOL_LIBRARY: &str = "vo_spool_library";
 pub const CORE_COMPONENTS: [&str; 16] = [
     "dbus_manager",
     "database",
@@ -559,6 +561,10 @@ impl Server {
             self.load_component(&config, comp)?;
             cfg_sections.shift_remove(comp);
         }
+        // the printer counts its own spools without a Spoolman server
+        if !cfg_sections.contains_key("spoolman") {
+            cfg_sections.insert(SPOOL_LIBRARY.into(), ());
+        }
         for (section, _) in cfg_sections {
             self.load_component_optional(&config, &section);
         }
@@ -597,7 +603,7 @@ impl Server {
         let comp_cfg = if SERVER_COMPONENTS.contains(&name) {
             config.clone()
         } else {
-            let fallback = if CORE_COMPONENTS.contains(&name) { Some("server") } else { None };
+            let fallback = if CORE_COMPONENTS.contains(&name) || name == SPOOL_LIBRARY { Some("server") } else { None };
             config.getsection_fallback(name, fallback)
         };
         match crate::components::load_component(self, &comp_cfg, name) {

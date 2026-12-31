@@ -6,9 +6,9 @@ A Rust port of [Moonraker](https://github.com/Arksine/moonraker), the API server
 [Rusti3D/moonruster](https://github.com/Rusti3D/moonruster)**, and most of this README is theirs.
 
 This fork prepares it to stand in for Moonraker on QIDI printers that run
-[Valve Oil](https://github.com/thelegendtubaguy/valve-oil). **It isn't ready for that.** What QIDI
-added to Moonraker is missing, such as its way of starting a print and its 3MF files, and nothing here
-has run on a printer. For any other printer, use Rusti3D/moonruster.
+[Valve Oil](https://github.com/thelegendtubaguy/valve-oil). **It isn't ready for that.** It has
+what QIDI's clients and Valve Oil use of the parts they added to Moonraker, compared with QIDI's server on a
+stand-in Klipper, but nothing here has run on a printer. For any other printer, use Rusti3D/moonruster.
 
 ## What differs from Rusti3D/moonruster
 
@@ -28,7 +28,7 @@ back to the original.
 | A panic ends the request it is in, and is logged | It could leave a client without an answer, or stop the file manager |
 | One pinned toolchain and container build, checks for every push, no releases | A build can be repeated and compared |
 
-What QIDI added to Moonraker, as its server does it. Differences are in the table too:
+What QIDI and Valve Oil added to Moonraker, as the printers' server does it. Differences are in the table too:
 
 | Part | Differs from QIDI's |
 | --- | --- |
@@ -38,6 +38,11 @@ What QIDI added to Moonraker, as its server does it. Differences are in the tabl
 | Sliced `.3mf` files: their metadata with each plate's (`vo_plates`), `used_extruders`, `preset_colours`, the names of the plates' pictures, `metascan`, and an upload that starts its print | An upload that names no plate prints the one the file was sliced from. What the archive doesn't say is left out rather than ending in no metadata at all. The pictures keep the file's name after a move, a file copied into the folder is announced, and the file's last print is kept when it is read again |
 | `machine_name` and `dev_name` in the system information, no object outlines in a status, and no login for the printer's own programs with `force_logins` | A request the printer's nginx passes on for another computer needs the login. A name that can't be kept is logged rather than an error |
 | `/api/qidiclient/*`, which an agent answers, and `printer.connection.send_event_to_all` | An agent that comes back takes over its name and methods from its lost connection. An agent's error says less |
+| Valve Oil's spools: the tags, places and slots of a Spoolman server's spools, and the printer's own spool library when there is no `[spoolman]` section | None were found |
+
+Left out, as nothing of Valve Oil's or QIDI's slicers asks for it: QIDI's cloud and its MQTT service, the
+status copies for its touchscreen app, `/server/client/info`, `/server/files/delete_batch_file`, and the table of system
+statistics.
 
 ## Build and test
 

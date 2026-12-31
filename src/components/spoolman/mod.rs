@@ -1,4 +1,12 @@
-// Integration with Spoolman (port of moonraker/components/spoolman.py)
+// Integration with Spoolman (port of moonraker/components/spoolman.py, with
+// Valve Oil's changes to it, moonraker_spoolman.py)
+//
+// The printer's own spool library (library.rs) is this component too,
+// connected to the one vo-services serves on the printer.
+
+mod library;
+mod places;
+mod tags;
 
 use crate::common::*;
 use crate::components::history::{History, HistoryFieldData};
@@ -16,6 +24,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 const DB_NAMESPACE: &str = "moonraker";
 const ACTIVE_SPOOL_KEY: &str = "spoolman.spool_id";
+pub use library::SpoolLibrary;
 
 fn ws_error_string(e: &tokio_tungstenite::tungstenite::Error) -> String {
     use tokio_tungstenite::tungstenite::Error as E;
@@ -33,6 +42,11 @@ fn ws_error_string(e: &tokio_tungstenite::tungstenite::Error) -> String {
 }
 
 pub struct SpoolManager {
+    /// the printer's own spool library rather than a Spoolman server
+    is_library: bool,
+    /// one tag or slot at a time looks for its spool
+    registering: tokio::sync::Mutex<()>,
+    locating: tokio::sync::Mutex<()>,
     pub spoolman_url: String,
     ws_url: String,
     sync_rate_seconds: i64,
@@ -52,9 +66,16 @@ pub struct SpoolManager {
     http: Rc<HttpClient>,
 }
 
+fn missing(component: &str) -> ConfigError {
+    ConfigHelper::error(format!("Component ({}) not found", component))
+}
+
+fn remote(method: impl Fn(Map<String, Value>) + 'static) -> crate::components::klippy_connection::RemoteMethod {
+    crate::components::klippy_connection::remote_method(method)
+}
+
 impl SpoolManager {
     pub fn new(config: &ConfigHelper) -> Result<Rc<Self>, ConfigError> {
-        let srv = server();
         let orig_url = config.get("server")?;
         let re = regex::Regex::new(r"^(?i:(?P<scheme>https?)://)?(?P<host>.+)").unwrap();
         let caps = re
@@ -62,8 +83,24 @@ impl SpoolManager {
             .ok_or_else(|| ConfigHelper::error(format!("Section [spoolman], Option server: {}: Invalid URL format", orig_url)))?;
         let scheme = caps.name("scheme").map(|m| m.as_str().to_string()).unwrap_or("http".into());
         let host = caps["host"].trim_end_matches('/').to_string();
+        let sm = Self::connected_to(&scheme, &host, config.getint_b("sync_rate", Some(5), Bounds::min(1.0))?, false)?;
+        let srv = server();
+        srv.get::<History>().ok_or_else(|| missing("history"))?.register_auxiliary_field(sm.spool_history.clone()).map_err(|e| ConfigHelper::error(e.message))?;
+        srv.get::<crate::components::announcements::Announcements>().ok_or_else(|| missing("announcements"))?.register_feed("spoolman");
+        let s = sm.clone();
+        let _ = srv.register_remote_method("vo_spoolman_find_tag", remote(move |args| s.find_tag(args)));
+        let s = sm.clone();
+        let _ = srv.register_remote_method("vo_spoolman_locations", remote(move |_| s.update_places()));
+        let s = sm.clone();
+        srv.on::<crate::events::KlippyReady>(move |_| s.update_places());
+        let s = sm.clone();
+        srv.on_values("spoolman:spoolman_status_changed", move |_| s.update_places());
+        Ok(sm)
+    }
+
+    fn connected_to(scheme: &str, host: &str, sync_rate_seconds: i64, is_library: bool) -> Result<Rc<Self>, ConfigError> {
+        let srv = server();
         let ws_scheme = if scheme == "https" { "wss" } else { "ws" };
-        let sync_rate_seconds = config.getint_b("sync_rate", Some(5), Bounds::min(1.0))?;
         let spool_id: Rc<Cell<Option<i64>>> = Rc::new(Cell::new(None));
         let sid = spool_id.clone();
         let spool_history = HistoryFieldData::new(
@@ -82,16 +119,11 @@ impl SpoolManager {
             None,
         )
         .map_err(|e| ConfigHelper::error(e.message))?;
-        let history: Rc<History> =
-            srv.get::<crate::components::history::History>().ok_or_else(|| ConfigHelper::error("Component (history) not found"))?;
-        history.register_auxiliary_field(spool_history.clone()).map_err(|e| ConfigHelper::error(e.message))?;
-        let http: Rc<HttpClient> =
-            srv.get::<crate::components::http_client::HttpClient>().ok_or_else(|| ConfigHelper::error("Component (http_client) not found"))?;
-        let ann: Rc<crate::components::announcements::Announcements> = srv
-            .get::<crate::components::announcements::Announcements>()
-            .ok_or_else(|| ConfigHelper::error("Component (announcements) not found"))?;
-        ann.register_feed("spoolman");
+        let http: Rc<HttpClient> = srv.get::<crate::components::http_client::HttpClient>().ok_or_else(|| missing("http_client"))?;
         let sm = Rc::new(SpoolManager {
+            is_library,
+            registering: Default::default(),
+            locating: Default::default(),
             spoolman_url: format!("{}://{}/api", scheme, host),
             ws_url: format!("{}://{}/api/v1/spool", ws_scheme, host),
             sync_rate_seconds,
@@ -112,6 +144,7 @@ impl SpoolManager {
         });
         srv.register_notification("spoolman:active_spool_set", None);
         srv.register_notification("spoolman:spoolman_status_changed", None);
+        srv.register_notification("vo_spool_library:spool_changed", Some("vo_spool_library_changed"));
         let s = sm.clone();
         srv.on_async::<crate::events::KlippyReady, _, _>(move |_| {
             let s = s.clone();
@@ -150,8 +183,8 @@ impl SpoolManager {
         );
         let s = Rc::downgrade(&sm);
         let _ = srv.register_remote_method(
-            "spoolman_set_active_spool",
-            crate::components::klippy_connection::remote_method(move |args| {
+            if is_library { "vo_spool_library_set_active" } else { "spoolman_set_active_spool" },
+            remote(move |args| {
                 if let Some(s) = s.upgrade() {
                     match args.get("spool_id") {
                         None | Some(Value::Null) => s.set_active_spool(None),
@@ -262,7 +295,7 @@ impl SpoolManager {
         }
     }
 
-    fn decode_message(&self, message: &str) {
+    fn decode_message(self: &Rc<Self>, message: &str) {
         let event: Value = match serde_json::from_str(message) {
             Ok(v) => v,
             Err(e) => {
@@ -273,8 +306,13 @@ impl SpoolManager {
         if event.get("resource").and_then(|v| v.as_str()) != Some("spool") {
             return;
         }
+        let is_deleted = event.get("type").and_then(|v| v.as_str()) == Some("deleted");
+        if let Some(id) = event.get("payload").and_then(|p| p.get("id")).and_then(|v| v.as_i64()).filter(|_| is_deleted) {
+            self.forget(id);
+        }
+        server().send_event("vo_spool_library:spool_changed", vec![event.clone()]);
         if let Some(sid) = self.spool_id.get() {
-            if event.get("type").and_then(|v| v.as_str()) == Some("deleted")
+            if is_deleted
                 && event.get("payload").and_then(|p| p.get("id")).and_then(|v| v.as_i64()) == Some(sid)
             {
                 self.pending_reports.borrow_mut().shift_remove(&sid);
@@ -292,6 +330,7 @@ impl SpoolManager {
             let opts = RequestOpts { connect_timeout: 1.0, request_timeout: 2.0, enable_cache: true, ..Default::default() };
             let response = self.http.get_opts(&format!("{}/v1/spool/{}", self.spoolman_url, sid), &[], opts).await;
             if response.status_code == 404 {
+                self.forget_if_library(sid);
                 log::info!("Spool ID {} not found, setting to None", sid);
                 self.pending_reports.borrow_mut().shift_remove(&sid);
                 self.set_active_spool(None);
@@ -323,6 +362,8 @@ impl SpoolManager {
         match initial {
             Some(e) => {
                 self.highest_epos.set(e);
+                // a slot's spool can become the active one before the toolhead moves
+                self.last_epos.set(e);
                 Ok(())
             }
             None => {
@@ -377,7 +418,7 @@ impl SpoolManager {
         }
         self.spool_history.update(json!(spool_id));
         self.spool_id.set(spool_id);
-        let _ = server().database().insert_item(DB_NAMESPACE, &json!(ACTIVE_SPOOL_KEY), json!(spool_id));
+        let _ = server().database().insert_item(DB_NAMESPACE, &json!(self.active_spool_key()), json!(spool_id));
         self.highest_epos.set(self.last_epos.get());
         server().send_event("spoolman:active_spool_set", vec![json!({"spool_id": spool_id})]);
         log::info!("Setting active spool to: {}", spool_id.map(|i| i.to_string()).unwrap_or("None".into()));
@@ -405,7 +446,7 @@ impl SpoolManager {
         self.sync_rate_seconds
     }
 
-    pub async fn report_extrusion(&self) {
+    pub async fn report_extrusion(self: &Rc<Self>) {
         if !self.ws_connected.get() {
             return;
         }
@@ -428,6 +469,7 @@ impl SpoolManager {
                 .await;
             if response.has_error() {
                 if response.status_code == 404 {
+                    self.forget_if_library(spool_id);
                     self.pending_reports.borrow_mut().shift_remove(&spool_id);
                     if Some(spool_id) == self.spool_id.get() {
                         log::info!("Spool ID {} not found, setting to None", spool_id);
@@ -450,10 +492,55 @@ impl SpoolManager {
         }
     }
 
-    fn handle_spool_id_request(&self, req: WebRequest) -> ApiResult {
+    fn active_spool_key(&self) -> &'static str {
+        if self.is_library { library::ACTIVE_SPOOL_KEY } else { ACTIVE_SPOOL_KEY }
+    }
+
+    /// Has Klipper take a spool that is gone out of its slot
+    fn forget(self: &Rc<Self>, spool: i64) {
+        let sm = self.clone();
+        if spool > 0 {
+            spawn(async move { sm.tell_klipper(&format!("VO_SPOOL_LIBRARY FORGET={}", spool)).await });
+        }
+    }
+
+    /// Klipper may have been down when the library's spool was deleted
+    fn forget_if_library(self: &Rc<Self>, spool: i64) {
+        if self.is_library {
+            self.forget(spool);
+        }
+    }
+
+    async fn tell_klipper(&self, script: &str) {
+        if !self.is_closing.get() && server().klippy_apis().run_gcode(script).await.is_err() {
+            log::warn!("Klipper did not run {}", script);
+        }
+    }
+
+    async fn slots(&self, fields: &[&str]) -> Value {
+        let object = json!({"vo_spool_library": fields});
+        let status = server().klippy_apis().query_objects(object.as_object().unwrap_or(&Map::new())).await;
+        status.unwrap_or_default().get("vo_spool_library").cloned().unwrap_or(json!({}))
+    }
+
+    async fn ask(&self, method: &str, path: &str, body: Option<Value>) -> HttpResponse {
+        let opts = RequestOpts { connect_timeout: 1.0, request_timeout: 3.0, ..Default::default() };
+        self.http.request(method, &format!("{}/v1/{}", self.spoolman_url, path), body.map_or(Body::None, Body::Json), &[], opts).await
+    }
+
+    /// A spool picked while a slot is loaded is that slot's spool
+    async fn give_to_loaded_slot(&self, spool: Option<i64>) {
+        if !self.slots(&["loaded_slot"]).await["loaded_slot"].is_null() {
+            self.tell_klipper(&format!("VO_SPOOL_LIBRARY SPOOL={}", spool.unwrap_or(0))).await;
+        }
+    }
+
+    fn handle_spool_id_request(self: &Rc<Self>, req: WebRequest) -> ApiResult {
         if req.get_request_type() == RequestType::POST {
             let spool_id = req.get_int_opt("spool_id")?;
             self.set_active_spool(spool_id);
+            let sm = self.clone();
+            spawn(async move { sm.give_to_loaded_slot(spool_id).await });
         }
         Ok(json!({"spool_id": self.spool_id.get()}))
     }
@@ -514,6 +601,7 @@ impl SpoolManager {
         json!({
             "spoolman_connected": self.ws_connected.get(),
             "pending_reports": pending,
+            "vo_spool_changes": true,
             "spool_id": self.spool_id.get(),
         })
     }
@@ -530,7 +618,7 @@ impl Component for SpoolManager {
     }
 
     async fn component_init(self: Rc<Self>) -> Result<(), ServerError> {
-        let sid = server().database().get_item(DB_NAMESPACE, Some(&json!(ACTIVE_SPOOL_KEY)), Some(Value::Null)).await?;
+        let sid = server().database().get_item(DB_NAMESPACE, Some(&json!(self.active_spool_key())), Some(Value::Null)).await?;
         self.spool_id.set(sid.as_i64());
         let h = spawn(self.clone().connect_websocket());
         self.connection_task.set(h);

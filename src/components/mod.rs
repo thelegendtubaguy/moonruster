@@ -91,6 +91,7 @@ named! {
     "shell_command" => shell_command::ShellCommandFactory,
     "simplyprint" => simplyprint::SimplyPrint,
     "spoolman" => spoolman::SpoolManager,
+    "vo_spool_library" => spoolman::SpoolLibrary,
     "td1" => td1::Td1,
     "template" => template::TemplateFactory,
     "timelapse" => timelapse::Timelapse,
@@ -109,7 +110,7 @@ fn wrap<T: crate::server::Component + 'static>(c: Rc<T>) -> Loaded {
 }
 
 /// Names of the available components (the modules in moonraker.components)
-pub const COMPONENT_NAMES: &[&str] = &["application", "websockets", "klippy_connection", "klippy_apis", "database", "template", "secrets", "authorization", "file_manager", "machine", "data_store", "shell_command", "proc_stats", "job_state", "job_queue", "history", "http_client", "announcements", "webcam", "extensions", "dbus_manager", "ldap", "octoprint_compat", "mqtt", "sensor", "spoolman", #[cfg(feature = "update-manager")] "update_manager", "gpio", "button", "power", "notifier", "zeroconf", "wled", "paneldue", #[cfg(feature = "analysis")] "analysis", "td1", "timelapse", "simplyprint"];
+pub const COMPONENT_NAMES: &[&str] = &["application", "websockets", "klippy_connection", "klippy_apis", "database", "template", "secrets", "authorization", "file_manager", "machine", "data_store", "shell_command", "proc_stats", "job_state", "job_queue", "history", "http_client", "announcements", "webcam", "extensions", "dbus_manager", "ldap", "octoprint_compat", "mqtt", "sensor", "spoolman", "vo_spool_library", #[cfg(feature = "update-manager")] "update_manager", "gpio", "button", "power", "notifier", "zeroconf", "wled", "paneldue", #[cfg(feature = "analysis")] "analysis", "td1", "timelapse", "simplyprint"];
 
 /// Returns Ok(None) when no component with the given name exists
 pub fn load_component(_server: &Rc<Server>, config: &ConfigHelper, name: &str) -> Result<Option<Loaded>, ConfigError> {
@@ -144,6 +145,7 @@ pub fn load_component(_server: &Rc<Server>, config: &ConfigHelper, name: &str) -
         "mqtt" => wrap(mqtt::load_component(config)?),
         "sensor" => wrap(sensor::load_component(config)?),
         "spoolman" => wrap(spoolman::load_component(config)?),
+        "vo_spool_library" => wrap(spoolman::SpoolLibrary::new()?),
         #[cfg(feature = "update-manager")]
         "update_manager" => wrap(update_manager::load_component(config)?),
         "gpio" => wrap(gpio::load_component(config)),
