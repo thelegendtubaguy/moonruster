@@ -1,3 +1,46 @@
+# Moonruster, fork for QIDI printers
+
+A Rust port of [Moonraker](https://github.com/Arksine/moonraker), the API server for
+[Klipper](https://github.com/Klipper3d/klipper). **The port is the work of
+[shawn-makes-stuff](https://github.com/shawn-makes-stuff) and the other authors of
+[Rusti3D/moonruster](https://github.com/Rusti3D/moonruster)**, and most of this README is theirs.
+
+This fork prepares it to stand in for Moonraker on QIDI printers that run
+[Valve Oil](https://github.com/thelegendtubaguy/valve-oil). **It isn't ready for that.** What QIDI
+added to Moonraker is missing, such as its way of starting a print and its 3MF files, and nothing here
+has run on a printer. For any other printer, use Rusti3D/moonruster.
+
+## What differs from Rusti3D/moonruster
+
+The branch is `qidi`, from 0.2.1 (`c6bb370`). Each fix is a commit of its own, so any of them can go
+back to the original.
+
+| Change | Why |
+| --- | --- |
+| It can't update itself, and `[update_manager]` and `[analysis]` are Cargo features that are off | What installs it on a printer also updates it, and checks what it installs |
+| It doesn't rewrite its unit file or `moonraker.conf`, and never tries a password | The same. Shutdown, reboot and service calls work as Moonraker's do |
+| Python components are off by default | A static program can't load them |
+| Archives, uploads and object processing go through files in pieces | The printers have about 200 MB of memory free while they print, and print files can be larger |
+| An upload is stored whole or refused, and a refused one leaves the file that was there | A full disk could cut a print file short without a word |
+| A client that stops reading is dropped once 4 MB of updates wait for it | They used to pile up without a limit |
+| The database has a thread of its own, and listings are read on other threads | Everyone waited while one client's request read or wrote the disk |
+| A panic ends the request it is in, and is logged | It could leave a client without an answer, or stop the file manager |
+| One pinned toolchain and container build, checks for every push, no releases | A build can be repeated and compared |
+
+## Build and test
+
+```bash
+tools/container.sh fetch    # the crates in Cargo.lock, with a network
+tools/container.sh test     # without one
+tools/container.sh build    # the static arm64 program and its SHA-256
+```
+
+This needs Docker on an arm64 computer. The program is `~/.cache/moonruster/dist/moonruster-linux-aarch64`.
+The same source gives the same bytes. The plugin sources compile with `--features plugins`, but this
+fork doesn't test them.
+
+---
+
 # Moonruster
 
 A Rust port of [Moonraker](https://github.com/Arksine/moonraker), the API server for
@@ -23,8 +66,8 @@ WLED over serial, uhubctl, real smart plugs, Spoolman and SimplyPrint cloud.
 
 Known differences from Moonraker:
 
-- The update manager's `moonraker` entry updates Moonruster from this repo's GitHub releases
-  (the binary for its architecture, then a service restart) instead of a git checkout.
+- The update manager is left out unless it is built with `--features update-manager`, and never updates
+  Moonruster itself.
 - Thumbnails generated for the 32x32 preview can differ by a few bytes from Pillow's output.
 - Pre-SQLite (LMDB) databases are not converted.
 - The `Server` header reports `Moonruster/<version>`.
@@ -101,8 +144,7 @@ scripts/remote-install.sh pi@printer.local       # swaps an existing moonraker.s
 scripts/remote-install.sh pi@printer.local -r    # goes back to Moonraker
 ```
 
-copies a static binary for the printer's architecture (from `dist/`, built with
-`tools/cross_build.sh`, or the latest release) and swaps the service over SSH.
+copies a static binary for the printer's architecture from `dist/` and swaps the service over SSH.
 
 ## Command line
 
@@ -117,4 +159,5 @@ moonruster [-d <data path>] [-c <configfile>] [-l <logfile>] [-u <unixsocket>] [
 
 ## License
 
-GPL-3.0, as Moonraker.
+GPL-3.0, as Moonraker. See [LICENSE](LICENSE). Moonraker is by Eric Callahan and its contributors.
+Moonruster is by its authors at [Rusti3D/moonruster](https://github.com/Rusti3D/moonruster).
