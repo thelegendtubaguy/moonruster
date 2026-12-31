@@ -29,7 +29,12 @@ pub use storage::{MetadataMap, MetadataStorage};
 use std::sync::Arc;
 pub use sync_lock::*;
 
-pub const VALID_GCODE_EXTS: [&str; 5] = [".gcode", ".g", ".gco", ".ufp", ".nc"];
+pub const VALID_GCODE_EXTS: [&str; 6] = [".gcode", ".g", ".gco", ".ufp", ".nc", ".3mf"];
+
+/// A sliced archive, which Klipper prints a plate of
+pub fn is_3mf(name: &str) -> bool {
+    name.to_lowercase().ends_with(".3mf")
+}
 
 /// python's os.stat().st_mtime
 pub fn st_mtime(meta: &std::fs::Metadata) -> f64 {
@@ -460,6 +465,9 @@ impl FileManager {
         let _g = self.sync_lock.acquire().await;
         let f = req.get_str("filename")?;
         let gcpath = PathBuf::from(self.get_directory("gcodes")).join(&f);
+        if is_3mf(&f) {
+            return self.rescan_3mf(&abspath(&gcpath.to_string_lossy()), &f).await;
+        }
         if !gcpath.is_file() {
             return Err(ServerError::new(format!("File '{}' does not exist", f), 404));
         }
@@ -478,6 +486,27 @@ impl FileManager {
         if let Some(o) = md.as_object_mut() {
             o.insert("filename".into(), json!(f));
         }
+        Ok(md)
+    }
+
+    /// Reads a .3mf again. What is known of it stays when that fails
+    async fn rescan_3mf(&self, path: &str, asked: &str) -> ApiResult {
+        let gcodes = self.get_directory("gcodes");
+        if !is_inside(path, &gcodes) {
+            return Err(ServerError::new("3MF rescan path is outside the gcodes root", 403));
+        }
+        self.paths().check_reserved_path(path, false)?;
+        if !Path::new(path).is_file() {
+            return Err(ServerError::new(format!("File '{}' does not exist", asked), 404));
+        }
+        let name = relpath(path, &gcodes);
+        let info = self.get_path_info(path, "gcodes", true)?;
+        let mut md = self
+            .gcode_metadata
+            .read_again(&name, info)
+            .await
+            .ok_or_else(|| ServerError::new(format!("Failed to parse metadata for file '{}'", name), 500))?;
+        md["filename"] = json!(name);
         Ok(md)
     }
 
@@ -765,7 +794,7 @@ impl FileManager {
             dest_path,
             tmp_file_path: args.get("tmp_file_path").map(crate::pyfmt::py_str).unwrap_or_default(),
             start_print,
-            plateindex: args.get("plateindex").map(crate::pyfmt::py_str).unwrap_or_else(|| "1".into()),
+            plateindex: args.get("plateindex").map(crate::pyfmt::py_str),
             unzip_ufp,
             ext,
         })
@@ -787,7 +816,7 @@ impl FileManager {
         let mut started = false;
         let mut queued = false;
         if info.start_print {
-            let options = StartOptions { plateindex: Some(info.plateindex.clone()), ..Default::default() };
+            let options = StartOptions { plateindex: info.plateindex.clone(), ..Default::default() };
             if can_start && server().klippy_apis().start_print(&info.filename, options, user.clone()).await.is_ok() {
                 started = true;
             }
@@ -989,7 +1018,7 @@ pub struct UploadInfo {
     pub tmp_file_path: String,
     pub start_print: bool,
     /// the plate of a 3MF to print
-    pub plateindex: String,
+    pub plateindex: Option<String>,
     pub unzip_ufp: bool,
     pub ext: String,
     pub is_link: bool,

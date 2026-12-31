@@ -2,7 +2,8 @@
 
 use crate::common::ServerError;
 use crate::components::database::{MoonrakerDatabase, NamespaceWrapper};
-use crate::components::file_manager::{path_join, VALID_GCODE_EXTS};
+use crate::components::file_manager::{is_3mf, path_join, VALID_GCODE_EXTS};
+use crate::metadata::threemf;
 use crate::confighelper::ConfigHelper;
 use crate::server::{server, spawn};
 use crate::utils::AsyncEvent;
@@ -21,6 +22,9 @@ type PendingRequest = (Map<String, Value>, Rc<AsyncEvent>);
 
 /// Every file's metadata. A listing on another thread reads it as it was when asked for
 pub type MetadataMap = IndexMap<String, Arc<Value>>;
+
+/// Set in a file's request when what is known of it isn't enough
+const READ_AGAIN: &str = "read_again";
 
 pub struct MetadataStorage {
     enable_object_proc: bool,
@@ -175,10 +179,13 @@ impl MetadataStorage {
     }
 
     fn has_valid_data(&self, fname: &str, path_info: &Map<String, Value>) -> bool {
-        if path_info.get("ufp_path").map(|v| !v.is_null()).unwrap_or(false) {
+        if path_info.get("ufp_path").map(|v| !v.is_null()).unwrap_or(false) || path_info.contains_key(READ_AGAIN) {
             return false;
         }
         let md = self.metadata.borrow();
+        if is_3mf(fname) && md.get(fname).is_none_or(|m| m["vo_3mf_extractor"] != threemf::READER) {
+            return false;
+        }
         let default = Arc::new(json!({"size": "", "modified": 0}));
         let m = md.get(fname).unwrap_or(&default);
         for field in ["size", "modified"] {
@@ -226,7 +233,8 @@ impl MetadataStorage {
         for (fname, md) in records {
             let full = path_join(&gc, fname);
             let fdir = crate::pycompat::posixpath::dirname(&full).to_string();
-            if let Some(thumbs) = md.get("thumbnails").and_then(|t| t.as_array()) {
+            // vo-qidi-agent removes a .3mf's pictures, as it makes them
+            if let Some(thumbs) = md.get("thumbnails").and_then(|t| t.as_array()).filter(|_| !is_3mf(fname)) {
                 for t in thumbs {
                     let rel = match t.get("relative_path").and_then(|p| p.as_str()) {
                         Some(r) => r,
@@ -251,12 +259,17 @@ impl MetadataStorage {
         }
         let mut src = Vec::new();
         let mut dst = Vec::new();
+        let mut renamed = Map::new();
         let keys: Vec<String> = self.metadata.borrow().keys().cloned().collect();
         for f in keys {
             if f.starts_with(&prev) {
                 let new_f = path_join(new_dir, &f[prev.len()..]);
                 let md = self.take(&f);
-                if let Some(md) = md {
+                if let Some(mut md) = md {
+                    if is_3mf(&new_f) {
+                        threemf::rename_pictures(&mut md, &new_f);
+                        renamed.insert(new_f.clone(), md.clone());
+                    }
                     self.put(&new_f, md);
                     src.push(f);
                     dst.push(new_f);
@@ -265,6 +278,9 @@ impl MetadataStorage {
         }
         if !src.is_empty() {
             let _ = self.mddb.move_batch(src, dst);
+        }
+        for (name, md) in renamed {
+            let _ = self.mddb.insert(&name, md);
         }
     }
 
@@ -281,6 +297,13 @@ impl MetadataStorage {
             }
             Some(m) => m,
         };
+        if is_3mf(new) {
+            let mut md = md;
+            threemf::rename_pictures(&mut md, new);
+            let _ = self.mddb.pop(prev);
+            self.insert(new, md);
+            return true;
+        }
         self.put(new, md.clone());
         let _ = self.mddb.move_batch(vec![prev.to_string()], vec![new.to_string()]);
         self.move_thumbnails(prev, new, &md).await;
@@ -319,12 +342,24 @@ impl MetadataStorage {
         }
     }
 
+    /// Reads a file's metadata again, with whoever waits for it already. None when that fails
+    pub async fn read_again(&self, fname: &str, mut path_info: Map<String, Value>) -> Option<Value> {
+        let id = |md: Option<Value>| md.and_then(|m| m.get("uuid").cloned());
+        let before = id(self.get(fname));
+        path_info.insert(READ_AGAIN.into(), json!(true));
+        if let Some((info, _)) = self.pending_requests.borrow_mut().get_mut(fname) {
+            info.insert(READ_AGAIN.into(), json!(true));
+        }
+        self.parse_metadata(fname, path_info).wait().await;
+        self.get(fname).filter(|md| md.get("uuid").is_some() && id(Some(md.clone())) != before)
+    }
+
     pub fn parse_metadata(&self, fname: &str, path_info: Map<String, Value>) -> Rc<AsyncEvent> {
         if let Some((_, e)) = self.pending_requests.borrow().get(fname) {
             return e.clone();
         }
         let evt = AsyncEvent::new();
-        let ext = crate::utils::splitext_ext(fname);
+        let ext = crate::utils::splitext_ext(fname).to_lowercase();
         if !VALID_GCODE_EXTS.contains(&ext.as_str()) || self.has_valid_data(fname, &path_info) {
             evt.set();
             return evt;
@@ -378,13 +413,18 @@ impl MetadataStorage {
                 }
             }
             if !ok {
-                if ufp.is_none() {
-                    let md = json!({
+                let read_again = self.pending_requests.borrow().get(&fname).is_some_and(|(info, _)| info.contains_key(READ_AGAIN));
+                if ufp.is_none() && !(read_again && self.metadata.borrow().contains_key(&fname)) {
+                    let mut md = json!({
                         "size": path_info.get("size").cloned().unwrap_or(json!(0)),
                         "modified": path_info.get("modified").cloned().unwrap_or(json!(0)),
                         "print_start_time": null,
                         "job_id": null,
                     });
+                    if is_3mf(&fname) {
+                        // or it is read again whenever the server starts
+                        md["vo_3mf_extractor"] = json!(threemf::READER);
+                    }
                     self.insert(&fname, md);
                 }
                 log::info!("Unable to extract metadata from file: {}", fname);
@@ -405,7 +445,7 @@ impl MetadataStorage {
             "processors": processors,
         });
         let mut timeout = self.default_timeout;
-        if ufp_path.is_some() || self.enable_object_proc {
+        if ufp_path.is_some() || self.enable_object_proc || is_3mf(filename) {
             timeout = timeout.max(300.0);
         }
         if !processors.is_empty() {
@@ -447,8 +487,11 @@ impl MetadataStorage {
         if md.is_empty() {
             return Err(ServerError::bad("Unable to extract metadata"));
         }
-        md.insert("print_start_time".into(), Value::Null);
-        md.insert("job_id".into(), Value::Null);
+        // the last print of a file that is only read again is still its last print
+        let known = self.get(&path).filter(|known| is_3mf(&path) && ["size", "modified"].iter().all(|field| known.get(field) == md.get(*field)));
+        for field in ["print_start_time", "job_id"] {
+            md.insert(field.into(), known.as_ref().map_or(Value::Null, |known| known[field].clone()));
+        }
         self.insert(&path, Value::Object(md));
         Ok(())
     }
