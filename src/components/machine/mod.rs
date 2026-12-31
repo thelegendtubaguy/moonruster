@@ -81,8 +81,7 @@ impl Component for Machine {
         true
     }
     async fn component_init(self: Rc<Self>) -> Result<(), ServerError> {
-        let m = self.clone();
-        spawn(async move { m.update_usb_ids(false).await });
+        // usb.ids, for the names of USB devices, is read when it is there and never fetched
         self.provider.initialize().await?;
         if !self.inside_container.get() {
             let virt = self.provider.check_virt_status().await;

@@ -465,7 +465,8 @@ impl Announcements {
     pub fn new(config: &ConfigHelper) -> Result<Rc<Self>, crate::confighelper::ConfigError> {
         let srv = server();
         let entry_mgr = EntryManager::new()?;
-        let moonlight_enabled = config.getboolean_or("enable_moonlight", true)?;
+        // fetched only for a configuration that asks for announcements
+        let moonlight_enabled = config.getboolean_or("enable_moonlight", config.has_section("announcements"))?;
         if !moonlight_enabled {
             srv.add_log_rollover_item("moonlight_disabled", "Moonlight Disabled, remote announcement feeds unavailable", true);
         }
