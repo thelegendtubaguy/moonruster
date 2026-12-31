@@ -2,6 +2,7 @@
 
 use crate::common::*;
 use crate::components::application::{error_response, full_body, Body, HttpError, HttpRequest, HttpResponse};
+use crate::components::authorization::{is_same_origin, request_origin};
 use crate::confighelper::ConfigHelper;
 use crate::server::{server, spawn, Component};
 use async_trait::async_trait;
@@ -646,20 +647,6 @@ fn text_response(status: u16, body: &str) -> HttpResponse {
 }
 
 /// tornado's default WebSocketHandler.check_origin
-fn same_origin(origin: &str, host: Option<&str>) -> bool {
-    let netloc = match url::Url::parse(origin) {
-        Ok(u) => {
-            let mut n = u.host_str().unwrap_or("").to_string();
-            if let Some(p) = u.port() {
-                n = format!("{}:{}", n, p);
-            }
-            n.to_lowercase()
-        }
-        Err(_) => origin.to_lowercase(),
-    };
-    Some(netloc.as_str()) == host
-}
-
 /// Handles both /websocket and /klippysocket upgrade requests
 pub async fn serve_websocket(
     mut req: Request<Incoming>,
@@ -682,15 +669,14 @@ pub async fn serve_websocket(
         match a.authenticate_request(info, true).await {
             Ok(u) => user = u,
             Err(e) => {
-                if bridge {
+                if bridge || e.status == 403 {
                     return (Err(error_response(&e, None)), None);
                 }
                 log::info!("Websocket Failed Authentication: {}", e.reason_phrase());
                 need_auth = true;
             }
         }
-        let origin = info.header("Origin").or_else(|| info.header("Sec-Websocket-Origin"));
-        cors_allowed = a.check_cors(origin.as_deref()).await;
+        cors_allowed = is_same_origin(info) || a.check_cors(request_origin(info).as_deref()).await;
     }
     let mut klippy_stream = None;
     if bridge {
@@ -715,12 +701,8 @@ pub async fn serve_websocket(
     if !conn_hdr.split(',').any(|s| s.trim().to_lowercase() == "upgrade") {
         return (Err(text_response(400, "\"Connection\" must be \"Upgrade\".")), user);
     }
-    let origin = info.header("Origin").or_else(|| info.header("Sec-Websocket-Origin"));
-    if let Some(o) = &origin {
-        let host = info.header("Host");
-        if !same_origin(o, host.as_deref()) && !cors_allowed {
-            return (Err(text_response(403, "Cross origin websockets not allowed")), user);
-        }
+    if !cors_allowed && !is_same_origin(info) {
+        return (Err(text_response(403, "Cross origin websockets not allowed")), user);
     }
     let ver = info.header("Sec-WebSocket-Version").unwrap_or_default();
     if !["7", "8", "13"].contains(&ver.as_str()) {

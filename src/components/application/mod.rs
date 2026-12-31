@@ -536,10 +536,14 @@ impl MoonrakerApp {
         self.register_endpoint(endpoint, request_types, cb, transports, wrap_result, None, true, false)
     }
 
+    /// An endpoint of Klipper's. Only one that reads can be asked for with GET,
+    /// as a link or a picture on any website sends a GET
     pub fn register_remote_endpoint(&self, endpoint: &str, cb: ApiCallback) -> Result<(), ServerError> {
+        const READ_ONLY: [&str; 5] = ["info", "objects/list", "objects/query", "gcode/help", "query_endstops/status"];
+        let types = if READ_ONLY.contains(&endpoint) { RequestType::GET | RequestType::POST } else { RequestType::POST };
         self.register_endpoint(
             endpoint,
-            RequestType::GET | RequestType::POST,
+            types,
             cb,
             TransportType::all(),
             true,

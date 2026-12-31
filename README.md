@@ -24,6 +24,7 @@ back to the original.
 | An upload is stored whole or refused, and a refused one leaves the file that was there | A full disk could cut a print file short without a word |
 | A client that stops reading is dropped once 4 MB of updates wait for it | They used to pile up without a limit |
 | The database has a thread of its own, and listings are read on other threads | Everyone waited while one client's request read or wrote the disk |
+| Pages of other websites are refused unless `cors_domains` has them, and a client is trusted for its address only when it used an IP address or a local name, or one `cors_domains` or `allowed_hosts` has | Moonraker's own checks since December 2026. A name such as `printer.example.com` needs a line in `cors_domains` |
 | A panic ends the request it is in, and is logged | It could leave a client without an answer, or stop the file manager |
 | One pinned toolchain and container build, checks for every push, no releases | A build can be repeated and compared |
 

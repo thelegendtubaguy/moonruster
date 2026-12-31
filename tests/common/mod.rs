@@ -96,8 +96,9 @@ impl Server {
         // there, so it isn't fetched
         std::fs::write(folder.0.join("misc/usb.ids"), "").unwrap();
         let provider = if sections.contains("[machine]") { "" } else { "[machine]\nprovider: none\n" };
+        let auth = if sections.contains("[authorization]") { "" } else { "[authorization]\ntrusted_clients:\n    127.0.0.0/8\n" };
         let conf = format!(
-            "[server]\nhost: 127.0.0.1\nport: {port}\nklippy_uds_address: {}\n[authorization]\ntrusted_clients:\n    127.0.0.0/8\n{provider}{sections}\n",
+            "[server]\nhost: 127.0.0.1\nport: {port}\nklippy_uds_address: {}\n{auth}{provider}{sections}\n",
             folder.0.join("comms/klippy.sock").display()
         );
         std::fs::write(folder.0.join("config/moonraker.conf"), conf).unwrap();
@@ -181,7 +182,10 @@ impl Server {
     }
 
     pub fn request(&self, method: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> Response {
-        let mut head = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+        let mut head = format!("{method} {target} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+        if !headers.iter().any(|(k, _)| *k == "Host") {
+            head.push_str("Host: 127.0.0.1\r\n");
+        }
         for (k, v) in headers {
             head.push_str(&format!("{k}: {v}\r\n"));
         }

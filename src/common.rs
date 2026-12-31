@@ -427,9 +427,7 @@ impl ApiDefinition {
             }
         }
         let mut rpc_methods = Vec::new();
-        let mut request_types = request_types;
         if is_remote {
-            request_types = RequestType::GET | RequestType::POST;
             rpc_methods.push(http_path[1..].replace('/', "."));
         } else if transports != TransportType::HTTP {
             let name_parts: Vec<&str> = http_path[1..].split('/').collect();

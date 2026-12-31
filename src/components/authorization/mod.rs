@@ -30,8 +30,10 @@ const RESERVED_USERS: [&str; 2] = [API_USER, TRUSTED_USER];
 const JWT_EXP_TIME: i64 = 3600;
 
 mod crypto;
+mod origin;
 
 pub use crypto::*;
+pub use origin::{is_same_origin, redirect_origin, request_origin};
 
 struct UserSqlDefinition;
 
@@ -127,6 +129,10 @@ pub struct Authorization {
     oneshot_tokens: RefCell<HashMap<String, OneshotToken>>,
     cors_domains: Vec<Regex>,
     cors_patterns: Vec<String>,
+    /// the only names this server answers to, when set
+    allowed_hosts: Vec<Regex>,
+    /// names logged as refused
+    refused_hosts: RefCell<std::collections::HashSet<String>>,
     trusted_ips: Vec<IpAddr>,
     trusted_ranges: Vec<ipnet::IpNet>,
     trusted_domains: Vec<String>,
@@ -221,38 +227,33 @@ impl Authorization {
         db.register_table(&UserSqlDefinition).map_err(crate::confighelper::ConfigError::from)?;
         let hi = srv.get_host_info();
         let issuer = format!("http://{}:{}", hi["hostname"].as_str().unwrap_or(""), hi["port"]);
-        let mut cors_domains = Vec::new();
-        let mut cors_patterns = Vec::new();
         let bad_re = Regex::new(r"^.+\.[^:]*\*").unwrap();
-        for domain in config.getlist_opt("cors_domains", Some(vec![]), Some("\n"))?.unwrap_or_default() {
-            if bad_re.is_match(&domain) {
-                srv.add_warning(
-                    &format!(
-                        "[authorization]: Unsafe domain '{}' in option 'cors_domains'. Wildcards are not permitted in the top level domain.",
-                        domain
-                    ),
-                    None,
-                    true,
-                );
-                continue;
+        let site_patterns = |option: &str| -> Result<Vec<String>, crate::confighelper::ConfigError> {
+            let mut patterns = Vec::new();
+            for domain in config.getlist_opt(option, Some(vec![]), Some("\n"))?.unwrap_or_default() {
+                let warning = if bad_re.is_match(&domain) {
+                    format!(
+                        "[authorization]: Unsafe domain '{}' in option '{}'. Wildcards are not permitted in the top level domain.",
+                        domain, option
+                    )
+                } else if domain.ends_with('/') {
+                    format!(
+                        "[authorization]: Invalid domain '{}' in option '{}'.  Domain's cannot contain a trailing slash.",
+                        domain, option
+                    )
+                } else {
+                    patterns.push(domain.replace('.', "\\.").replace('*', ".*"));
+                    continue;
+                };
+                srv.add_warning(&warning, None, true);
             }
-            if domain.ends_with('/') {
-                srv.add_warning(
-                    &format!(
-                        "[authorization]: Invalid domain '{}' in option 'cors_domains'.  Domain's cannot contain a trailing slash.",
-                        domain
-                    ),
-                    None,
-                    true,
-                );
-            } else {
-                let pat = domain.replace('.', "\\.").replace('*', ".*");
-                if let Ok(re) = Regex::new(&format!("^(?:{})", pat)) {
-                    cors_domains.push(re);
-                    cors_patterns.push(pat);
-                }
-            }
-        }
+            Ok(patterns)
+        };
+        let compile = |p: &String| Regex::new(&format!("^(?i:{})", p)).ok();
+        let mut cors_patterns = site_patterns("cors_domains")?;
+        cors_patterns.retain(|p| compile(p).is_some());
+        let cors_domains = cors_patterns.iter().filter_map(compile).collect();
+        let allowed_hosts = site_patterns("allowed_hosts")?.iter().filter_map(compile).collect();
         let mut trusted_ips = Vec::new();
         let mut trusted_ranges = Vec::new();
         let mut trusted_domains = Vec::new();
@@ -316,6 +317,8 @@ impl Authorization {
             oneshot_tokens: RefCell::new(HashMap::new()),
             cors_domains,
             cors_patterns,
+            allowed_hosts,
+            refused_hosts: Default::default(),
             trusted_ips,
             trusted_ranges,
             trusted_domains,
@@ -960,6 +963,7 @@ impl Authorization {
     }
 
     pub async fn authenticate_request(&self, req: &HttpRequest, auth_required: bool) -> Result<Option<UserInfo>, HttpError> {
+        self.check_allowed_host(req)?;
         if req.method == "OPTIONS" {
             return Ok(None);
         }
@@ -996,6 +1000,9 @@ impl Authorization {
                 if let Some(o) = orig_ip {
                     self.check_trusted_proxy(o).await?;
                 }
+                self.check_trusted_host(req)?;
+            } else if self.check_trusted_host(req).is_err() {
+                return Ok(None);
             }
             return Ok(Some(tu));
         }
@@ -1010,15 +1017,9 @@ impl Authorization {
             Some(o) if !self.cors_domains.is_empty() => o,
             _ => return false,
         };
-        for (re, pat) in self.cors_domains.iter().zip(self.cors_patterns.iter()) {
-            if let Some(m) = re.find(origin) {
-                if m.as_str() == origin {
-                    log::debug!("CORS Pattern Matched, origin: {}  | pattern: {}", origin, pat);
-                    return true;
-                } else {
-                    log::debug!("Partial Cors Match: {}", m.as_str());
-                }
-            }
+        if Self::matches_site(origin, &self.cors_domains) {
+            log::debug!("CORS Pattern Matched, origin: {}", origin);
+            return true;
         }
         static IP_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"^https?://([^/:]+)").unwrap());
         let ip_re = &*IP_RE;

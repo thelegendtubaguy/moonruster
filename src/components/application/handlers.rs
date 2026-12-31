@@ -219,18 +219,28 @@ impl MoonrakerApp {
         }
     }
 
-    /// AuthorizedRequestHandler.prepare(): returns (cors_enabled, user)
+    /// AuthorizedRequestHandler.prepare(): returns (cors_enabled, user). A
+    /// request from another website's page is refused unless cors_domains has
+    /// it. Browsers send simple ones without asking first
     pub async fn prepare_auth(&self, req: &HttpRequest, auth_required: bool) -> (bool, Result<Option<UserInfo>, HttpError>) {
-        let auth = server().get::<crate::components::authorization::Authorization>();
-        match auth {
-            None => (false, Ok(None)),
-            Some(auth) => {
-                let origin = req.header("Origin");
-                let cors = auth.check_cors(origin.as_deref()).await;
-                let user = auth.authenticate_request(req, auth_required).await;
-                (cors, user)
+        self.prepare_auth_for(req, auth_required, true).await
+    }
+
+    async fn prepare_auth_for(&self, req: &HttpRequest, auth_required: bool, need_cors: bool) -> (bool, Result<Option<UserInfo>, HttpError>) {
+        use crate::components::authorization as auth;
+        let Some(auth_comp) = server().get::<auth::Authorization>() else {
+            return (false, Ok(None));
+        };
+        let mut cors = false;
+        if !auth::is_same_origin(req) {
+            let origin = auth::request_origin(req);
+            cors = auth_comp.check_cors(origin.as_deref()).await;
+            if !cors && need_cors {
+                log::debug!("Cross origin request refused: {} {}, origin {:?}, host {:?}", req.method, req.path, origin, req.header("Host"));
+                return (false, Err(HttpError::with_reason(403, "Cross Origin Requests Forbidden")));
             }
         }
+        (cors, auth_comp.authenticate_request(req, auth_required).await)
     }
 
     pub(super) async fn handle_not_found(&self, req: &HttpRequest) -> (HttpResponse, Option<UserInfo>) {
@@ -408,7 +418,10 @@ impl MoonrakerApp {
         let auth = server().get::<crate::components::authorization::Authorization>();
         let allowed = match auth {
             None => false,
-            Some(a) => a.check_cors(Some(url.trim_end_matches('/'))).await,
+            Some(a) => match crate::components::authorization::redirect_origin(&url) {
+                Some(origin) => a.check_cors(Some(&origin)).await,
+                None => false,
+            },
         };
         if !allowed {
             return (error_response(&HttpError::new(400), cors_req), user);
@@ -440,7 +453,7 @@ impl MoonrakerApp {
                 if ce {
                     summary.push("CORS is enabled.  Cross origin requests will be allowed for origins that match one of the patterns specified in the 'cors_domain' option of the [authorization] section.".into());
                 } else {
-                    summary.push("All cross origin requests will be blocked by the browser. The 'cors_domains' option in [authorization] must be  configured to enable CORS.".into());
+                    summary.push("CORS is disabled, all cross origin requests will be denied. The 'cors_domains' option in [authorization] must be  configured to enable CORS.".into());
                 }
                 (authorized, ce)
             }
@@ -513,7 +526,9 @@ impl MoonrakerApp {
         } else {
             !AUTHORIZED_EXTS.contains(&utils::splitext_ext(&req.path).to_lowercase().as_str())
         };
-        let (cors, user) = self.prepare_auth(req, need_auth).await;
+        // a page may show a picture from here, or lead to a file
+        let need_cors = !matches!(req.method.as_str(), "GET" | "HEAD") || req.has_header("Origin");
+        let (cors, user) = self.prepare_auth_for(req, need_auth, need_cors).await;
         let cors_req = if cors { Some(req) } else { None };
         let user = match user {
             Err(e) => return (error_response(&e, cors_req), None),
