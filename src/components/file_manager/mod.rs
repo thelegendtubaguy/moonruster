@@ -1,6 +1,7 @@
 // Enhanced gcode file management and analysis
 // (port of moonraker/components/file_manager/file_manager.py)
 
+mod archive;
 pub mod observer;
 mod paths;
 pub mod storage;
@@ -672,89 +673,11 @@ impl FileManager {
             return Err(ServerError::bad("At least one file or directory must be specified"));
         }
         self.sync_lock.setup("create_file", &dest_path, false)?;
-        self.zip_files(&items, &dest_path, store_only)?;
+        let rules = self.paths();
+        in_background("zip", move || archive::zip_files(&rules, &items, &dest_path, store_only)).await?;
         self.observer.on_item_create(&dest_root, &dest_str, false);
         let ret = self.sched_changed_event("create_file", &dest_root, &dest_str, None, None, false);
         Ok(json!({"destination": ret["item"], "action": "zip_files"}))
-    }
-
-    fn zip_files(&self, items: &[String], destination: &Path, store_only: bool) -> Result<(), ServerError> {
-        use std::io::Write;
-        use std::os::unix::fs::MetadataExt;
-        let temp_dest = std::env::temp_dir().join(destination.file_name().unwrap_or_default());
-        let file = std::fs::File::create(&temp_dest)?;
-        let mut zw = zip::ZipWriter::new(file);
-        let method = if store_only { zip::CompressionMethod::Stored } else { zip::CompressionMethod::Deflated };
-        let mut processed = std::collections::HashSet::new();
-        // Err(None) is a PermissionError, which is skipped for directory children
-        let add = |zw: &mut zip::ZipWriter<std::fs::File>, path: &Path, arc: &str| -> Result<bool, Option<ServerError>> {
-            let data = match std::fs::read(path) {
-                Ok(d) => d,
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    return Err(None);
-                }
-                Err(e) => return Err(Some(e.into())),
-            };
-            let meta = std::fs::metadata(path).map_err(|e| Some(e.into()))?;
-            let mtime = chrono::DateTime::from_timestamp(meta.mtime(), 0).map(|d| d.with_timezone(&chrono::Local).naive_local());
-            let mut opts = zip::write::SimpleFileOptions::default().compression_method(method).unix_permissions(meta.mode() & 0o7777);
-            if let Some(m) = mtime {
-                use chrono::{Datelike, Timelike};
-                if let Ok(dt) = zip::DateTime::from_date_and_time(
-                    m.year() as u16,
-                    m.month() as u8,
-                    m.day() as u8,
-                    m.hour() as u8,
-                    m.minute() as u8,
-                    m.second() as u8,
-                ) {
-                    opts = opts.last_modified_time(dt);
-                }
-            }
-            zw.start_file(arc, opts).map_err(|e| Some(ServerError::exc(e.to_string())))?;
-            zw.write_all(&data).map_err(|e| Some(e.into()))?;
-            Ok(true)
-        };
-        for item in items {
-            let (root, sp) = self.convert_request_path(item)?;
-            let root_path = PathBuf::from(self.get_directory(&root));
-            let root_parent = root_path.parent().unwrap_or(Path::new("/")).to_path_buf();
-            let ip = PathBuf::from(&sp);
-            self.check_reserved_path(&sp, false)?;
-            if !ip.exists() {
-                return Err(ServerError::bad(format!("No file/directory exits at '{}'", item)));
-            }
-            if ip.is_file() {
-                let st = std::fs::metadata(&ip)?;
-                if !processed.insert((st.dev(), st.ino())) {
-                    continue;
-                }
-                let rel = ip.strip_prefix(&root_parent).unwrap_or(&ip).to_string_lossy().to_string();
-                add(&mut zw, &ip, &rel).map_err(|e| e.unwrap_or_else(|| ServerError::exc(format!("[Errno 13] Permission denied: '{}'", ip.display()))))?;
-                continue;
-            } else if !ip.is_dir() {
-                return Err(ServerError::bad(format!("Item at path '{}' is not a valid file or directory", item)));
-            }
-            for e in std::fs::read_dir(&ip)?.flatten() {
-                let cp = e.path();
-                if cp.is_file() {
-                    if self.is_reserved_path(&cp.to_string_lossy(), false) {
-                        continue;
-                    }
-                    let st = std::fs::metadata(&cp)?;
-                    if !processed.insert((st.dev(), st.ino())) {
-                        continue;
-                    }
-                    let rel = cp.strip_prefix(&root_parent).unwrap_or(&cp).to_string_lossy().to_string();
-                    if let Err(Some(e)) = add(&mut zw, &cp, &rel) {
-                        return Err(e);
-                    }
-                }
-            }
-        }
-        zw.finish().map_err(|e| ServerError::exc(e.to_string()))?;
-        shutil_move(&temp_dest.to_string_lossy(), &destination.to_string_lossy()).map_err(ServerError::bad)?;
-        Ok(())
     }
 
     pub fn get_path_info(&self, path: &str, root: &str, raise_error: bool) -> Result<Map<String, Value>, ServerError> {
@@ -1028,6 +951,21 @@ impl FileManager {
 /// Runs what waits for the disk on another thread
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, ServerError> + Send + 'static) -> Result<T, ServerError> {
     tokio::task::spawn_blocking(f).await.map_err(|e| ServerError::exc(e.to_string()))?
+}
+
+/// blocking() for work that takes minutes: a thread of its own at a low
+/// priority, so a print running beside it keeps the processor
+async fn in_background<T: Send + 'static>(
+    name: &str,
+    f: impl FnOnce() -> Result<T, ServerError> + Send + 'static,
+) -> Result<T, ServerError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().name(name.into()).spawn(move || {
+        // SAFETY: setpriority takes no pointers. On Linux 0 is the calling thread alone
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+        let _ = tx.send(f());
+    })?;
+    rx.await.unwrap_or_else(|_| Err(ServerError::exc(format!("The {} thread failed", name))))
 }
 
 pub struct UploadInfo {

@@ -2,6 +2,41 @@
 mod common;
 use common::*;
 use serde_json::{json, Value};
+use std::io::Read;
+use std::time::Duration;
+
+const MB: usize = 1024 * 1024;
+
+// A 200 MB file is archived in pieces, and the server answers others meanwhile
+#[test]
+fn an_archive_is_not_held_in_memory() {
+    let srv = Server::start("");
+    std::fs::write(srv.path("gcodes/small.gcode"), "G28\n").unwrap();
+    std::fs::File::create(srv.path("gcodes/big.gcode")).unwrap().set_len(200 * MB as u64).unwrap();
+    let before = srv.memory("VmHWM:");
+    let slowest = srv.slowest_answer_during(|| {
+        let r = srv.post("/server/files/zip", &json!({"items": ["gcodes"], "dest": "config/all.zip"})).result();
+        assert_eq!(r["destination"]["path"], "all.zip");
+    });
+    let grown = srv.memory("VmHWM:").saturating_sub(before) / 1024;
+    assert!(grown < 60, "{grown} MB more memory");
+    assert!(slowest < Duration::from_millis(500), "a request took {slowest:?}");
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(srv.path("config/all.zip")).unwrap()).unwrap();
+    assert_eq!(zip.by_name("gcodes/big.gcode").unwrap().size(), 200 * MB as u64);
+    let mut small = String::new();
+    zip.by_name("gcodes/small.gcode").unwrap().read_to_string(&mut small).unwrap();
+    assert_eq!(small, "G28\n");
+    assert_eq!(std::fs::read_dir(srv.path("tmp")).unwrap().count(), 0);
+}
+
+#[test]
+fn a_failed_archive_leaves_nothing() {
+    let srv = Server::start("");
+    let r = srv.post("/server/files/zip", &json!({"items": ["gcodes/none.gcode"], "dest": "config/all.zip"}));
+    assert_eq!(r.status, 400);
+    assert!(!srv.path("config/all.zip").exists());
+    assert_eq!(std::fs::read_dir(srv.path("tmp")).unwrap().count(), 0);
+}
 
 #[test]
 fn a_library_of_thousands_lists_whole() {
