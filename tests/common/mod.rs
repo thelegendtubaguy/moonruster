@@ -377,7 +377,7 @@ fn serve(s: UnixStream, requests: Arc<Mutex<Vec<Value>>>, answer: &dyn Fn(&str, 
         requests.lock().unwrap().push(req.clone());
         let method = req["method"].as_str().unwrap_or("").to_string();
         let result = answer(&method, &req["params"]).unwrap_or_else(|| match method.as_str() {
-            "info" => json!({"state": "ready", "state_message": "Printer is ready", "software_version": "test", "klipper_path": "/tmp", "python_path": "/tmp/python"}),
+            "info" => json!({"state": "ready", "state_message": "Printer is ready", "software_version": "test", "klipper_path": "/opt/klipper", "python_path": "/opt/klippy-env/bin/python"}),
             "list_endpoints" => json!({"endpoints": ["info", "gcode/script", "objects/list", "objects/query", "objects/subscribe"]}),
             "objects/list" => json!({"objects": ["webhooks", "virtual_sdcard", "print_stats", "toolhead", "display_status", "pause_resume"]}),
             "objects/query" | "objects/subscribe" => json!({"eventtime": 1.0, "status": {

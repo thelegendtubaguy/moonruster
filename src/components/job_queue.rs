@@ -1,6 +1,7 @@
 // Print Job Queue Implementation (port of moonraker/components/job_queue.py)
 
 use crate::common::*;
+use crate::components::print_start::StartOptions;
 use crate::confighelper::ConfigHelper;
 use crate::server::{server, spawn, Component};
 use async_trait::async_trait;
@@ -211,7 +212,8 @@ impl JobQueue {
                 }
             }
             self.set_queue_state("starting");
-            apis.start_print(&job.filename, true, job.user.clone()).await?;
+            let options = StartOptions { wait_klippy_started: true, ..Default::default() };
+            apis.start_print(&job.filename, options, job.user.clone()).await?;
             Ok(())
         }
         .await;

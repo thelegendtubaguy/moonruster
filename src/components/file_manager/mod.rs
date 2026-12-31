@@ -9,6 +9,7 @@ mod sync_lock;
 pub mod upload;
 
 use crate::common::*;
+use crate::components::print_start::StartOptions;
 use crate::confighelper::ConfigHelper;
 use crate::server::{server, spawn, Component};
 use crate::utils::{self, AsyncEvent};
@@ -21,7 +22,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 pub use paths::file_exists;
-use paths::{is_inside, PathRules, SharedList};
+pub use paths::is_inside;
+use paths::{PathRules, SharedList};
 pub use storage::{MetadataMap, MetadataStorage};
 use std::sync::Arc;
 pub use sync_lock::*;
@@ -167,6 +169,8 @@ impl FileManager {
         fm.register_data_folder("config", cfg_writable);
         config.get_opt_dep("log_path", true)?;
         fm.register_data_folder("logs", false);
+        // where a print's file is while it prints
+        fm.register_data_folder(".cache", false);
         let gc_path = fm.register_data_folder("gcodes", true);
         if gc_path.is_dir() {
             let mut prune = true;
@@ -760,6 +764,7 @@ impl FileManager {
             dest_path,
             tmp_file_path: args.get("tmp_file_path").map(crate::pyfmt::py_str).unwrap_or_default(),
             start_print,
+            plateindex: args.get("plateindex").map(crate::pyfmt::py_str).unwrap_or_else(|| "1".into()),
             unzip_ufp,
             ext,
         })
@@ -781,7 +786,8 @@ impl FileManager {
         let mut started = false;
         let mut queued = false;
         if info.start_print {
-            if can_start && server().klippy_apis().start_print(&info.filename, false, user.clone()).await.is_ok() {
+            let options = StartOptions { plateindex: Some(info.plateindex.clone()), ..Default::default() };
+            if can_start && server().klippy_apis().start_print(&info.filename, options, user.clone()).await.is_ok() {
                 started = true;
             }
             if self.queue_gcodes && !started {
@@ -981,6 +987,8 @@ pub struct UploadInfo {
     pub dest_path: String,
     pub tmp_file_path: String,
     pub start_print: bool,
+    /// the plate of a 3MF to print
+    pub plateindex: String,
     pub unzip_ufp: bool,
     pub ext: String,
     pub is_link: bool,
@@ -993,7 +1001,7 @@ fn is_close(a: f64, b: f64) -> bool {
 // Python's str(OSError) and shutil, as Moonraker's file manager uses them
 pub use crate::pycompat::shutil::{PARTIAL_PREFIX, py_os_error, shutil_copy2, shutil_copytree, shutil_move};
 
-fn disk_usage(path: &str) -> Value {
+pub(super) fn disk_usage(path: &str) -> Value {
     let c = match std::ffi::CString::new(path) {
         Ok(c) => c,
         Err(_) => return json!({"total": 0, "used": 0, "free": 0}),

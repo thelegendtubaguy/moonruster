@@ -1,6 +1,7 @@
 // OctoPrint API compatibility (port of moonraker/components/octoprint_compat.py)
 
 use crate::common::*;
+use crate::components::print_start::StartOptions;
 use crate::confighelper::ConfigHelper;
 use crate::server::{server, Component};
 use indexmap::IndexMap;
@@ -319,7 +320,8 @@ impl OctoPrintCompat {
         };
         let user = req.get_current_user().cloned();
         let mut started = false;
-        if !["printing", "paused", "not_avail"].contains(&pstate.as_str()) && apis.start_print(filename, false, user.clone()).await.is_ok() {
+        let options = StartOptions::from_request(&req)?;
+        if !["printing", "paused", "not_avail"].contains(&pstate.as_str()) && apis.start_print(filename, options, user.clone()).await.is_ok() {
             log::debug!("Job '{}' started via OctoPrint API", filename);
             started = true;
         }

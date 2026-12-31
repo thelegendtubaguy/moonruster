@@ -51,7 +51,7 @@ fn info_map(meta: &std::fs::Metadata, permissions: &str) -> Map<String, Value> {
 }
 
 /// Whether path is folder or lies below it, both absolute and normalized
-pub(super) fn is_inside(path: &str, folder: &str) -> bool {
+pub fn is_inside(path: &str, folder: &str) -> bool {
     path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || folder.ends_with('/'))
 }
 

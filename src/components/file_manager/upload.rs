@@ -102,7 +102,7 @@ pub async fn process_upload(
             continue;
         }
         // unregistered fields are discarded
-        let keep = ["root", "print", "path", "checksum"].contains(&name.as_str());
+        let keep = ["root", "print", "path", "checksum", "plateindex"].contains(&name.as_str());
         let mut data = Vec::new();
         while let Some(chunk) = field.chunk().await.map_err(|e| parse_error(&e))? {
             if keep && data.len() + chunk.len() > MAX_FIELD {
@@ -126,7 +126,7 @@ pub async fn process_upload(
         Some(f) if !f.trim().is_empty() => f,
         _ => return Err(HttpError::new(400)),
     };
-    for key in ["root", "print", "path"] {
+    for key in ["root", "print", "path", "plateindex"] {
         if let Some(v) = fields.get(key).filter(|v| !v.is_empty()) {
             values.insert(key.into(), json!(String::from_utf8_lossy(v)));
         }

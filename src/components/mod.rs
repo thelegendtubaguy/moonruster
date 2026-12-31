@@ -26,6 +26,7 @@ pub mod mqtt;
 pub mod octoprint_compat;
 pub mod paneldue;
 pub mod power;
+pub mod print_start;
 pub mod proc_stats;
 pub mod secrets;
 pub mod sensor;

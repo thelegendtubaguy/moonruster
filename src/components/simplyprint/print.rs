@@ -91,7 +91,7 @@ impl SimplyPrint {
         }
         let user = UserInfo::new("SimplyPrint", "");
         let mut data = json!({"state": "started"});
-        match server().klippy_apis().start_print(&pending, false, Some(user)).await {
+        match server().klippy_apis().start_print(&pending, Default::default(), Some(user)).await {
             Err(e) => {
                 log::error!("Print Failed to start\n{}", e.message);
                 data["state"] = json!("error");

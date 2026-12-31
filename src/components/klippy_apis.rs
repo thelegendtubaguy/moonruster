@@ -26,6 +26,8 @@ pub struct KlippyApi {
     host_subscription: RefCell<Map<String, Value>>,
     subscription_callbacks: RefCell<Vec<SubCallback>>,
     me: RefCell<Weak<KlippyApi>>,
+    /// held while a print starts
+    pub(super) start_lock: tokio::sync::Mutex<()>,
 }
 
 impl Component for KlippyApi {}
@@ -76,16 +78,13 @@ impl KlippyApi {
             host_subscription: RefCell::new(Map::new()),
             subscription_callbacks: RefCell::new(Vec::new()),
             me: RefCell::new(Weak::new()),
+            start_lock: Default::default(),
         });
         *api.me.borrow_mut() = Rc::downgrade(&api);
         gcode_endpoint!(srv, "/printer/print/pause", api, |a: Rc<KlippyApi>, _r: WebRequest| async move { a.pause_print().await });
         gcode_endpoint!(srv, "/printer/print/resume", api, |a: Rc<KlippyApi>, _r: WebRequest| async move { a.resume_print().await });
         gcode_endpoint!(srv, "/printer/print/cancel", api, |a: Rc<KlippyApi>, _r: WebRequest| async move { a.cancel_print().await });
-        gcode_endpoint!(srv, "/printer/print/start", api, |a: Rc<KlippyApi>, r: WebRequest| async move {
-            let filename = r.get_str("filename")?;
-            let user = r.get_current_user().cloned();
-            a.start_print(&filename, false, user).await
-        });
+        gcode_endpoint!(srv, "/printer/print/start", api, |a: Rc<KlippyApi>, r: WebRequest| async move { a.handle_start(r).await });
         gcode_endpoint!(srv, "/printer/print/power_off_print", api, |_a: Rc<KlippyApi>, _r: WebRequest| async move {
             server().database().resume_after_power_loss().await
         });
@@ -118,22 +117,6 @@ impl KlippyApi {
 
     pub async fn run_gcode(&self, script: &str) -> ApiResult {
         self.send_klippy_request(GCODE_ENDPOINT, json!({"script": script}), None).await
-    }
-
-    pub async fn start_print(&self, filename: &str, wait_klippy_started: bool, user: Option<UserInfo>) -> ApiResult {
-        let mut filename = filename.to_string();
-        if filename.starts_with('/') {
-            filename = filename[1..].to_string();
-        }
-        let filename = filename.replace('"', "\\\"");
-        let script = format!("SDCARD_PRINT_FILE FILENAME=\"{}\"", filename);
-        if wait_klippy_started {
-            server().klippy().wait_started(20.0).await;
-        }
-        log::info!("Requesting Job Start, filename = {}", filename);
-        let ret = self.run_gcode(&script).await?;
-        server().emit::<crate::events::JobStartComplete>(user);
-        Ok(ret)
     }
 
     pub async fn pause_print(&self) -> ApiResult {
