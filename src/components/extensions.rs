@@ -155,7 +155,10 @@ impl ExtensionManager {
                     Ok((stream, _)) => {
                         spawn(unix_client(stream));
                     }
-                    Err(e) => log::debug!("Unix accept error: {}", e),
+                    Err(e) => {
+                        log::debug!("Unix accept error: {}", e);
+                        tokio::time::sleep(crate::utils::ACCEPT_RETRY).await;
+                    }
                 }
             }
         }));

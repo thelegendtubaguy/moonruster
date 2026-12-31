@@ -404,6 +404,7 @@ impl MoonrakerApp {
                         Ok(s) => s,
                         Err(e) => {
                             log::debug!("Accept error: {}", e);
+                            tokio::time::sleep(utils::ACCEPT_RETRY).await;
                             continue;
                         }
                     };

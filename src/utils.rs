@@ -364,3 +364,7 @@ pub fn urlencode(pairs: &[(&str, String)]) -> String {
 
 // compiled once per pattern (crate::pycompat::re)
 pub use crate::pycompat::re::compile as regex;
+
+/// The wait after a failed accept. Out of file descriptors it fails again at
+/// once, for as long as none is closed
+pub const ACCEPT_RETRY: std::time::Duration = std::time::Duration::from_millis(100);

@@ -48,6 +48,14 @@ impl Response {
     }
 }
 
+/// What a server may use at most
+#[derive(Clone, Copy)]
+pub enum Limit {
+    /// a file's size in bytes, which stands in for a full disk
+    FileSize(u64),
+    OpenFiles(u64),
+}
+
 pub struct Server {
     pub folder: Folder,
     pub port: u16,
@@ -65,6 +73,10 @@ impl Server {
     }
 
     pub fn start_in(folder: Folder, sections: &str, env: &[(&str, &str)]) -> Self {
+        Self::start_limited(folder, sections, env, None)
+    }
+
+    pub fn start_limited(folder: Folder, sections: &str, env: &[(&str, &str)], limit: Option<Limit>) -> Self {
         let port = free_port();
         for d in ["config", "gcodes", "logs", "comms", "database", "misc", "tmp"] {
             std::fs::create_dir_all(folder.0.join(d)).unwrap();
@@ -78,8 +90,26 @@ impl Server {
         );
         std::fs::write(folder.0.join("config/moonraker.conf"), conf).unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_moonruster"));
-        cmd.arg("-d").arg(&folder.0).stdout(Stdio::null()).stderr(Stdio::null()).env("TMPDIR", folder.0.join("tmp"));
+        cmd.arg("-d").arg(&folder.0).stdout(Stdio::null()).stderr(std::fs::File::create(folder.0.join("stderr.txt")).unwrap()).env("TMPDIR", folder.0.join("tmp"));
         cmd.envs(env.iter().copied());
+        if let Some(limit) = limit {
+            let (resource, max) = match limit {
+                Limit::FileSize(n) => (libc::RLIMIT_FSIZE, n),
+                Limit::OpenFiles(n) => (libc::RLIMIT_NOFILE, n),
+            };
+            use std::os::unix::process::CommandExt;
+            // SAFETY: signal and setrlimit are async-signal-safe, and the limit outlives the call
+            unsafe {
+                cmd.pre_exec(move || {
+                    let limit = libc::rlimit { rlim_cur: max as libc::rlim_t, rlim_max: max as libc::rlim_t };
+                    libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                    match libc::setrlimit(resource, &limit) {
+                        0 => Ok(()),
+                        _ => Err(std::io::Error::last_os_error()),
+                    }
+                });
+            }
+        }
         let child = cmd.spawn().unwrap();
         let mut srv = Server { folder, port, child };
         let limit = Instant::now() + Duration::from_secs(30);
@@ -99,6 +129,33 @@ impl Server {
         std::fs::read_to_string(self.path("logs/moonraker.log")).unwrap_or_default()
     }
 
+    /// Every panic so far, in the server and in the programs it ran
+    pub fn panics(&self) -> Vec<String> {
+        let stderr = std::fs::read_to_string(self.path("stderr.txt")).unwrap_or_default();
+        let log = self.log();
+        stderr.lines().chain(log.lines()).filter(|l| l.contains("panicked at")).map(String::from).collect()
+    }
+
+    /// The longest time a request took while f ran
+    pub fn slowest_answer_during(&self, f: impl FnOnce() + Send) -> Duration {
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let t = s.spawn(|| {
+                let mut slowest = Duration::ZERO;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let start = Instant::now();
+                    assert_eq!(self.get("/server/info").status, 200);
+                    slowest = slowest.max(start.elapsed());
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                slowest
+            });
+            f();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            t.join().unwrap()
+        })
+    }
+
     pub fn is_running(&mut self) -> bool {
         self.child.try_wait().unwrap().is_none()
     }
@@ -107,11 +164,8 @@ impl Server {
         self.child.id()
     }
 
-    /// A field of /proc/<pid>/status in kB
     pub fn memory(&self, field: &str) -> u64 {
-        let status = std::fs::read_to_string(format!("/proc/{}/status", self.pid())).unwrap();
-        let line = status.lines().find(|l| l.starts_with(field)).unwrap();
-        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+        memory(self.pid(), field).unwrap()
     }
 
     pub fn request(&self, method: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> Response {
@@ -172,6 +226,12 @@ impl Drop for Server {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// A field of /proc/<pid>/status in kB
+pub fn memory(pid: u32, field: &str) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status.lines().find(|l| l.starts_with(field))?.split_whitespace().nth(1)?.parse().ok()
 }
 
 pub fn multipart(name: &str, data: &[u8], fields: &[(&str, &str)]) -> (String, Vec<u8>) {
