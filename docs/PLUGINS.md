@@ -314,7 +314,7 @@ would do) would make it cost only when `source_info` is used. To be measured on 
 
 ## Phase 3 status (2026-10-24, loader)
 
-Built (`src/plugins/`, cargo feature `plugins`, on by default):
+Built (`src/plugins/`, cargo feature `plugins`, off by default):
 - `capi.rs`: the C API table (3.10+); `py.rs`: owned references, exceptions with Moonraker-format tracebacks;
   `convert.rs`: Python <-> JSON values.
 - `mod.rs`: interpreter start as the venv's python, the asyncio driver, the GIL park hooks (main.rs).

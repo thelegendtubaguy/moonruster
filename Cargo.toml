@@ -77,10 +77,15 @@ analysis = []
 plugins = ["update-manager", "analysis"]
 
 [profile.release]
-# small binaries for printer hosts with little storage
+# small, for printer hosts with little storage and memory
+opt-level = "s"
 strip = true
 lto = true
 codegen-units = 1
 # a panic ends the request or the task it is in, and the server goes on.
 # "abort" would end the server
 panic = "unwind"
+
+# tests push real files through these
+[profile.dev.package."*"]
+opt-level = 2

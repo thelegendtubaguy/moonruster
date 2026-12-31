@@ -1,0 +1,4 @@
+# The toolchain in the image of tools/container.sh
+[toolchain]
+channel = "1.97.1"
+profile = "minimal"

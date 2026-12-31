@@ -9,15 +9,22 @@ printer images), SSH access, and a user with sudo (usually `pi`).
 
 ## 1. Get the binary (on your PC)
 
-Either download it from the [releases page](https://github.com/Rusti3D/moonruster/releases)
-(the install script does this for you), or build it yourself. Building needs Linux or WSL:
+For a 64-bit ARM printer, build it in the pinned container. This needs Docker:
+
+```bash
+tools/container.sh fetch
+tools/container.sh build
+mkdir -p dist && cp ~/.cache/moonruster/dist/moonruster-linux-aarch64 dist/
+```
+
+For other processors, build on Linux or WSL:
 
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf \
     arm-unknown-linux-musleabihf x86_64-unknown-linux-musl
 pip install ziglang cargo-zigbuild
-git clone https://github.com/Rusti3D/moonruster.git
+git clone -b qidi https://github.com/thelegendtubaguy/moonruster.git
 cd moonruster
 bash tools/cross_build.sh
 ```
@@ -41,8 +48,7 @@ From the `moonruster` folder on your PC (Linux, macOS, WSL or Git Bash on Window
 scripts/remote-install.sh pi@printer.local
 ```
 
-It detects the printer's architecture, copies the matching binary from `dist/` (or downloads it
-from the latest release), and on the printer:
+It detects the printer's architecture, copies the matching binary from `dist/`, and on the printer:
 
 - installs the binary to `/usr/local/bin/moonruster`
 - backs up `/etc/systemd/system/moonraker.service` to `moonraker.service.moonraker-backup`
@@ -102,9 +108,5 @@ else needs Python.
 
 ## Updating
 
-From Mainsail/Fluidd: the update manager's `moonraker` entry shows the installed Moonruster version
-against the latest [release](https://github.com/Rusti3D/moonruster/releases). Updating
-downloads the binary for the printer's architecture, replaces the installed one (with sudo when
-its folder isn't writable, e.g. `/usr/local/bin`) and restarts the service.
-
-Or build/download the new binary and run `scripts/remote-install.sh` again.
+This program doesn't update itself. Build the new one and run `scripts/remote-install.sh` again, or
+leave it to what installed it.
