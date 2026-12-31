@@ -80,3 +80,20 @@ pub(super) fn zip_files(rules: &PathRules, items: &[String], destination: &Path,
     }
     res.map(|_| ())
 }
+
+/// Archives files (blocking) by their names alone, uncompressed, as pictures are already
+pub(crate) fn zip_flat(files: &[PathBuf], destination: &Path) -> Result<(), ServerError> {
+    let unfinished = destination.with_extension("zip.part");
+    let write = || -> Result<(), ServerError> {
+        let mut zw = zip::ZipWriter::new(std::io::BufWriter::new(std::fs::File::create(&unfinished)?));
+        for file in files {
+            add(&mut zw, file, file.parent().unwrap_or(Path::new("/")), zip::CompressionMethod::Stored)?;
+        }
+        let file = zw.finish().map_err(|e| ServerError::exc(e.to_string()))?;
+        file.into_inner().map_err(|e| ServerError::from(e.into_error()))?;
+        Ok(std::fs::rename(&unfinished, destination)?)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&unfinished);
+    })
+}

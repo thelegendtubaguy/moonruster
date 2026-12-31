@@ -35,6 +35,7 @@ pub mod simplyprint;
 pub mod spoolman;
 pub mod td1;
 pub mod template;
+pub mod timelapse;
 #[cfg(feature = "update-manager")]
 pub mod update_manager;
 pub mod webcam;
@@ -92,6 +93,7 @@ named! {
     "spoolman" => spoolman::SpoolManager,
     "td1" => td1::Td1,
     "template" => template::TemplateFactory,
+    "timelapse" => timelapse::Timelapse,
     #[cfg(feature = "update-manager")]
     "update_manager" => update_manager::UpdateManager,
     "webcam" => webcam::WebcamManager,
@@ -107,7 +109,7 @@ fn wrap<T: crate::server::Component + 'static>(c: Rc<T>) -> Loaded {
 }
 
 /// Names of the available components (the modules in moonraker.components)
-pub const COMPONENT_NAMES: &[&str] = &["application", "websockets", "klippy_connection", "klippy_apis", "database", "template", "secrets", "authorization", "file_manager", "machine", "data_store", "shell_command", "proc_stats", "job_state", "job_queue", "history", "http_client", "announcements", "webcam", "extensions", "dbus_manager", "ldap", "octoprint_compat", "mqtt", "sensor", "spoolman", #[cfg(feature = "update-manager")] "update_manager", "gpio", "button", "power", "notifier", "zeroconf", "wled", "paneldue", #[cfg(feature = "analysis")] "analysis", "td1", "simplyprint"];
+pub const COMPONENT_NAMES: &[&str] = &["application", "websockets", "klippy_connection", "klippy_apis", "database", "template", "secrets", "authorization", "file_manager", "machine", "data_store", "shell_command", "proc_stats", "job_state", "job_queue", "history", "http_client", "announcements", "webcam", "extensions", "dbus_manager", "ldap", "octoprint_compat", "mqtt", "sensor", "spoolman", #[cfg(feature = "update-manager")] "update_manager", "gpio", "button", "power", "notifier", "zeroconf", "wled", "paneldue", #[cfg(feature = "analysis")] "analysis", "td1", "timelapse", "simplyprint"];
 
 /// Returns Ok(None) when no component with the given name exists
 pub fn load_component(_server: &Rc<Server>, config: &ConfigHelper, name: &str) -> Result<Option<Loaded>, ConfigError> {
@@ -154,6 +156,7 @@ pub fn load_component(_server: &Rc<Server>, config: &ConfigHelper, name: &str) -
         #[cfg(feature = "analysis")]
         "analysis" => wrap(analysis::load_component(config)?),
         "td1" => wrap(td1::load_component(config)?),
+        "timelapse" => wrap(timelapse::load_component(config)?),
         "simplyprint" => wrap(simplyprint::load_component(config)?),
         _ => return Ok(None),
     };

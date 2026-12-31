@@ -327,7 +327,7 @@ pub struct Klippy {
 }
 
 impl Klippy {
-    /// Listens in the server's folder. `answer` replaces the usual answer to a method
+    /// Listens in the server's folder. `answer` replaces the usual answer to a method, and {"refused": message} is an error
     pub fn listen(folder: &Path, answer: impl Fn(&str, &Value) -> Option<Value> + Send + Sync + 'static) -> Self {
         std::fs::create_dir_all(folder.join("comms")).unwrap();
         let sock = folder.join("comms/klippy.sock");
@@ -356,7 +356,10 @@ impl Klippy {
     pub fn send(&self, msg: &[u8]) -> bool {
         let mut data = msg.to_vec();
         data.push(3);
-        self.clients.lock().unwrap().iter_mut().all(|s| s.write_all(&data).is_ok())
+        let mut clients = self.clients.lock().unwrap();
+        // without those of a server that ended
+        clients.retain_mut(|s| s.write_all(&data).is_ok());
+        !clients.is_empty()
     }
 
     pub fn status(&self, eventtime: f64, status: Value) -> bool {
@@ -388,7 +391,11 @@ fn serve(s: UnixStream, requests: Arc<Mutex<Vec<Value>>>, answer: &dyn Fn(&str, 
             "gcode/script" => json!("ok"),
             _ => json!({}),
         });
-        let mut data = json!({"id": req["id"], "result": result}).to_string().into_bytes();
+        let answer = match result.get("refused") {
+            Some(message) => json!({"id": req["id"], "error": {"error": "CommandError", "message": message}}),
+            None => json!({"id": req["id"], "result": result}),
+        };
+        let mut data = answer.to_string().into_bytes();
         data.push(3);
         if out.write_all(&data).is_err() {
             return;

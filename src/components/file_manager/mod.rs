@@ -21,6 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+pub(crate) use archive::zip_flat;
 pub use paths::file_exists;
 pub use paths::is_inside;
 use paths::{PathRules, SharedList};
@@ -967,7 +968,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, ServerError> 
 
 /// blocking() for work that takes minutes: a thread of its own at a low
 /// priority, so a print running beside it keeps the processor
-async fn in_background<T: Send + 'static>(
+pub(crate) async fn in_background<T: Send + 'static>(
     name: &str,
     f: impl FnOnce() -> Result<T, ServerError> + Send + 'static,
 ) -> Result<T, ServerError> {

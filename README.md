@@ -34,6 +34,7 @@ What QIDI added to Moonraker, as its server does it. Differences are in the tabl
 | --- | --- |
 | The settings table, `server.database.config.*`, with the record of a print that a resume after a power loss needs, `printer.print.power_off_print`, and `server.history.update.one_job_id`. Either server can take over the database from the other | A resume without a record is refused. A list stored as a setting reads back as JSON. LAN only mode stays on and the AI detections off, as Valve Oil keeps them |
 | Print start: `.cache` emptied and filled off the server's thread, with `plateindex`, `uid` and `need_extract`, one start at a time and none during a print | A file that is missing or outside of `gcodes` is refused before anything is touched, and so is a start Klipper can't take. `fileurl` is refused, as QIDI's cloud isn't used. No console line with the file's metadata |
+| The time-lapse, as Valve Oil's Moonraker has it, with `[timelapse]`, `machine.timelapse.*`, and what the macros in `timelapse.cfg` call | The head is let go for every picture Klipper asks for, taken or not, and again after a restart of the server. A picture that fails leaves no file. The video is made from links to the pictures, so the next print can't cut it short. Klipper hears of it from the end of the print on. The archive of the pictures has the print's name, and a turned video a turned preview |
 
 ## Build and test
 
