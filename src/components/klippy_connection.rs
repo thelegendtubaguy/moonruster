@@ -34,6 +34,16 @@ pub fn remote_method<F: Fn(Map<String, Value>) + 'static>(f: F) -> RemoteMethod 
     })
 }
 
+/// Takes the outlines of a print's objects out of a status, as QIDI's Moonraker
+/// does. They are most of it, and are sent again whenever an object is
+/// excluded. A client that draws them asks for them with objects/query
+fn without_outlines(status: &mut Map<String, Value>) {
+    let objects = status.get_mut("exclude_object").and_then(|e| e.get_mut("objects")).and_then(Value::as_array_mut);
+    for object in objects.into_iter().flatten().filter_map(Value::as_object_mut) {
+        object.shift_remove("polygon");
+    }
+}
+
 struct SubEntry {
     transport: Rc<dyn ApiTransport>,
     sub: Rc<Subscription>,
@@ -212,10 +222,11 @@ impl KlippyConnection {
             remote_method(move |mut p| {
                 if let Some(kc) = k.upgrade() {
                     let eventtime = p.get("eventtime").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let status = match p.remove("status") {
+                    let mut status = match p.remove("status") {
                         Some(Value::Object(s)) => s,
                         _ => Map::new(),
                     };
+                    without_outlines(&mut status);
                     kc.process_status_update(eventtime, &status);
                 }
             }),
@@ -951,10 +962,11 @@ impl KlippyConnection {
         let mut result = self.request_standard("objects/subscribe", Value::Object(args), Some(20.0)).await?;
         // Klippy's status, taken out of the result: each object is moved to
         // the cache or the reply, and copied only when both need it
-        let all_status = match result.as_object_mut().and_then(|r| r.shift_remove("status")) {
+        let mut all_status = match result.as_object_mut().and_then(|r| r.shift_remove("status")) {
             Some(Value::Object(m)) => m,
             _ => Map::new(),
         };
+        without_outlines(&mut all_status);
         let mut pruned = Map::new();
         let mut status_diff = Map::new();
         {

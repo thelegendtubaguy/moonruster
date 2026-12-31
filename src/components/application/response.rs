@@ -216,7 +216,9 @@ pub fn error_response(err: &HttpError, cors: Option<&HttpRequest>) -> HttpRespon
     if err.status == 304 {
         return resp;
     }
-    let body = json!({"error": {"code": err.status, "message": reason, "traceback": synthetic_traceback(err)}});
+    // whole here, where the status line can't have a line break or a "<"
+    let message = err.reason.as_deref().unwrap_or(&reason);
+    let body = json!({"error": {"code": err.status, "message": message, "traceback": synthetic_traceback(err)}});
     resp.set_header("Content-Type", "application/json; charset=UTF-8");
     resp.set_body(body.to_string());
     resp

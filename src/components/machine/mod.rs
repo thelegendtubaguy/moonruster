@@ -53,6 +53,8 @@ use sysinfo::*;
 
 // ***** Machine *****
 
+const DEVICE_NAME_FILE: &str = "/dev_info.txt";
+
 pub struct Machine {
     allowed_services: RefCell<Vec<String>>,
     inside_container: Cell<bool>,
@@ -384,8 +386,15 @@ impl Machine {
         Ok(json!("ok"))
     }
 
-    async fn handle_sysinfo_request(self: Rc<Self>, _req: WebRequest) -> ApiResult {
+    async fn handle_sysinfo_request(self: Rc<Self>, req: WebRequest) -> ApiResult {
+        // QIDI's slicer names the printer it finds
+        if let Some(name) = req.get_str_opt("dev_name") {
+            if let Err(e) = tokio::fs::write(DEVICE_NAME_FILE, name).await {
+                log::info!("The printer's name isn't kept in {}: {}", DEVICE_NAME_FILE, e);
+            }
+        }
         let mut si = self.get_system_info();
+        si.insert("machine_name".into(), json!("QIDI"));
         si.insert("instance_ids".into(), json!({"moonraker": self.unit_name(), "klipper": server().klippy().unit_name()}));
         Ok(json!({"system_info": si}))
     }

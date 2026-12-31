@@ -985,7 +985,10 @@ impl Authorization {
                 }
             }
         }
-        if self.force_logins && self.users.borrow().len() > 1 {
+        // the printer's own programs have no login, whatever others need
+        let is_local = |ip: &str| crate::utils::parse_ip_address(ip).is_some_and(|ip| ip.is_loopback());
+        let local = is_local(&req.remote_ip) && is_local(&req.orig_remote_ip);
+        if self.force_logins && self.users.borrow().len() > 1 && !local {
             if !auth_required {
                 return Ok(None);
             }
