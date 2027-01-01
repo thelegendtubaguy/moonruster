@@ -90,6 +90,31 @@ fn programs_and_slicers_work() {
     assert_eq!(status(&srv, "GET", "/server/info", &[("Host", "")]), 200);
 }
 
+// A slicer keeps sending a key that was replaced. It gets what it would without one
+#[test]
+fn a_wrong_api_key_counts_as_none() {
+    let srv = Server::start(AUTH);
+    let wrong = ("X-Api-Key", "0123456789abcdef0123456789abcdef");
+    let far = [("X-Real-IP", "203.0.113.9"), ("X-Forwarded-For", "203.0.113.9")];
+    let right = srv.get("/access/api_key").result();
+    let right = ("X-Api-Key", right.as_str().unwrap());
+    for target in ["/server/info", "/api/version", "/access/user?token="] {
+        for (from, key, expected) in [(NGINX, wrong, 200), (NGINX, right, 200), (far, wrong, 401), (far, right, 200)] {
+            let headers = [("Host", "192.168.1.5"), from[0], from[1], key];
+            assert_eq!(status(&srv, "GET", target, &headers), expected, "{target} {headers:?}");
+        }
+        assert_eq!(status(&srv, "GET", target, &[("Host", "example.com"), NGINX[0], NGINX[1], wrong]), 401, "{target}");
+    }
+    let (ctype, body) = multipart("part.gcode", b"G28\n", &[("print", "false")]);
+    let headers = [("Host", "192.168.1.5"), NGINX[0], NGINX[1], wrong, ("Content-Type", ctype.as_str())];
+    assert_eq!(srv.request("POST", "/api/files/local", &headers, &body).status, 201);
+    // and where everyone needs a login, a wrong key isn't one
+    let srv = Server::start(&AUTH.replace("cors_domains:", "force_logins: True\ncors_domains:"));
+    let body = json!({"username": "a", "password": "password"}).to_string();
+    assert_eq!(srv.request("POST", "/access/user", &[("Content-Type", "application/json")], body.as_bytes()).status, 200);
+    assert_eq!(status(&srv, "GET", "/server/info", &[("Host", "192.168.1.5"), NGINX[0], NGINX[1], wrong]), 401);
+}
+
 // Another printer's page reads this one's state, as the paired printers' overview does
 #[test]
 fn allowed_websites_are_answered() {

@@ -976,13 +976,13 @@ impl Authorization {
                 return Ok(Some(u));
             }
         }
+        // A wrong key counts as none, as with QIDI's Moonraker: slicers send an old one from where no key is needed
+        let mut wrong_key = false;
         if let Some(key) = req.header("X-Api-Key") {
-            if !key.is_empty() {
-                match self.validate_api_key(&key) {
-                    Err(_) => return Err(HttpError::new(401)),
-                    Ok(Some(u)) => return Ok(Some(u)),
-                    Ok(None) => {}
-                }
+            match self.validate_api_key(&key) {
+                Ok(Some(u)) => return Ok(Some(u)),
+                Ok(None) => {}
+                Err(_) => wrong_key = true,
             }
         }
         // the printer's own programs have no login, whatever others need
@@ -1011,6 +1011,9 @@ impl Authorization {
         }
         if !auth_required {
             return Ok(None);
+        }
+        if wrong_key {
+            log::info!("Wrong API key from {}, which isn't a trusted client", req.remote_ip);
         }
         Err(HttpError::new(401))
     }
