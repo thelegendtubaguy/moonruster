@@ -15,6 +15,8 @@ const UID: &str = "60F20C3B";
 struct Spoolman {
     asked: Arc<Mutex<Vec<(String, Value)>>>,
     spools: Arc<Mutex<Vec<Value>>>,
+    /// the filament of the spool a slot is given
+    filament: Arc<Mutex<Value>>,
     /// a new spool is made, and the answer lost
     loses_answers: Arc<Mutex<bool>>,
 }
@@ -68,7 +70,7 @@ impl Spoolman {
         let id = path.split('/').nth(1).and_then(|id| id.parse::<usize>().ok());
         Some(match (method, path.split(['/', '?']).next()?, id) {
             ("POST", "tag", _) => json!({"uid": body["uid"], "reader_id": body["reader_id"], "matched_spool_id": null, "matched_filament_id": null}),
-            ("POST", "spool", None) if path == "spool/slot" => json!({"spool": {"id": 12}}),
+            ("POST", "spool", None) if path == "spool/slot" => json!({"spool": {"id": 12, "filament": *self.filament.lock().unwrap()}}),
             ("POST", "spool", None) => {
                 let spool = json!({"id": spools.len() + 1, "archived": false, "tags": [], "initial_weight": body["initial_weight"], "location": null});
                 spools.push(spool.clone());
@@ -119,6 +121,37 @@ fn answers(klippy: &Klippy) -> Vec<String> {
     klippy.scripts().into_iter().filter(|s| s.contains("SPOOL_LIBRARY")).collect()
 }
 
+// A slot is given every color of its spool, as the tag may not know them all
+fn a_slot_is_told_all_its_spools_colors(library: &Spoolman, srv: &Server, klippy: &Klippy) {
+    let mut told = answers(klippy).len();
+    for (filament, colors) in [
+        (json!({"multi_color_hexes": "12ab34,FFFFFF", "multi_color_direction": "longitudinal"}), " COLORS=12ab34,FFFFFF GRADIENT=1"),
+        (json!({"multi_color_hexes": "12ab34,FFFFFF,000000", "multi_color_direction": "coaxial"}), " COLORS=12ab34,FFFFFF,000000 GRADIENT=0"),
+        (json!({"multi_color_hexes": "12ab34,FFFFFF"}), " COLORS=12ab34,FFFFFF GRADIENT=0"),
+        (json!({"color_hex": "12ab34", "multi_color_hexes": null}), ""),
+        (json!({"multi_color_hexes": "12ab34", "multi_color_direction": "longitudinal"}), ""),
+        (json!({"multi_color_hexes": "12ab34,M112"}), ""),
+        (Value::Null, ""),
+    ] {
+        *library.filament.lock().unwrap() = filament;
+        ask(klippy, "vo_spool_library_slot", json!({"slot": 3, "read": READ, "action": "find", "tag": UID}));
+        told += 1;
+        srv.until("Klipper has its answer", 5, |_| answers(klippy).len() == told);
+        assert_eq!(answers(klippy)[told - 1], format!("_VO_SPOOL_LIBRARY_TAG SLOT=3 READ={READ} SPOOL=12{colors}"));
+    }
+    // a new filament says whether its colors blend, and one that says it oddly is ignored
+    let give = |gradient: Value| {
+        let filament = json!({"library": null, "vendor": "V", "name": "N", "material": "PLA", "colors": ["12ab34", "ffffff"], "gradient": gradient});
+        ask(klippy, "vo_spool_library_slot", json!({"slot": 3, "read": READ, "action": "new", "filament": filament}));
+    };
+    give(json!("yes"));
+    give(Value::Null);
+    give(json!(true));
+    srv.until("Klipper has its answer", 5, |_| answers(klippy).len() == told + 1);
+    let asked: Vec<Value> = library.asked.lock().unwrap().iter().filter(|(_, b)| b["action"] == "new").map(|(_, b)| b["filament"]["gradient"].clone()).collect();
+    assert_eq!(asked, [json!(true)]);
+}
+
 fn register(klippy: &Klippy) {
     let profile = json!({"vendor": "Elegoo", "name": "Elegoo PLA", "material": "PLA", "colors": ["12ab34"], "format": "qidi"});
     ask(klippy, "vo_spoolman_find_tag", json!({"slot": 5, "tag": "1a2b3c4d", "uid": UID, "request": READ, "profile": profile, "weight": 750}));
@@ -140,6 +173,7 @@ fn the_printer_has_a_spool_library_of_its_own() {
     assert_eq!(asked, json!({"slot": 3, "action": "find", "spool": null, "tag": UID, "filament": null}));
     ask(&klippy, "vo_spool_library_set_active", json!({"spool_id": 12}));
     srv.until("the spool is the active one", 5, |s| s.get("/server/spoolman/spool_id").result()["spool_id"] == 12);
+    a_slot_is_told_all_its_spools_colors(&library, &srv, &klippy);
 }
 
 // A spool made twice would count the same filament twice

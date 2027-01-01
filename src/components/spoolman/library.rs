@@ -52,6 +52,7 @@ fn is_filament(value: &Value) -> bool {
     value.is_object()
         && ["library", "vendor", "name", "material"].iter().all(|name| is_text(&value[name]))
         && value["colors"].as_array().is_some_and(|colors| colors.len() <= 16 && colors.iter().all(is_color))
+        && value.get("gradient").is_none_or(Value::is_boolean)
 }
 
 /// A slot's request in the form Klipper sends it: the read's number, and what the library is asked
@@ -108,9 +109,18 @@ impl SpoolManager {
         match response.json().map_err(|_| "not JSON")?.get("spool") {
             None => Err("no spool in the answer".into()),
             Some(Value::Null) => Ok("0".into()),
-            Some(spool) => Ok(tags::id_of(spool)?.to_string()),
+            Some(spool) => Ok(format!("{}{}", tags::id_of(spool)?, colors_of(&spool["filament"]))),
         }
     }
+}
+
+/// The colors of a filament that has several, which its spool's tag may not know all of, and whether they blend
+fn colors_of(filament: &Value) -> String {
+    let colors = filament["multi_color_hexes"].as_str().unwrap_or("");
+    if !colors.contains(',') || !colors.split(',').all(|c| is_hex(c, 6..=6)) {
+        return String::new();
+    }
+    format!(" COLORS={} GRADIENT={}", colors, (filament["multi_color_direction"] == "longitudinal") as u8)
 }
 
 #[async_trait(?Send)]
